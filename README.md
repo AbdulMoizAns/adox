@@ -220,3 +220,18 @@ The E2E harness is a developer test (kept outside the shipped extension folder, 
 ## 12. License
 
 [MIT](LICENSE) © 2026 Abdul Moiz Ansari
+
+---
+
+## ⚡ More Open-Source Tools by [Abdul Moiz Ansari](https://github.com/AbdulMoizAns)
+
+| Project | What It Does | Stack |
+| :--- | :--- | :--- |
+| [**Windows Driver Updater**](https://github.com/AbdulMoizAns/win-driver-updater) | WHQL-certified Windows 10/11 driver updater & hardware scanner with rollback | `Python` `Win32` `pnputil` |
+| [**Adox Ad Blocker**](https://github.com/AbdulMoizAns/adox) | Privacy-friendly Manifest V3 Chrome/Edge ad & tracker blocker (no telemetry) | `JavaScript` `MV3` `DNR` |
+| [**XION VPN Workstation**](https://github.com/AbdulMoizAns/XION-VPN) | Autonomous Windows desktop VPN with Sing-Box Layer-3 TUN & Cloudflare DoH | `Python` `Sing-Box` `Wintun` |
+| [**SHOX System Guardian**](https://github.com/AbdulMoizAns/shox) | Zero-dependency Windows monitor, RAM cleaner, hang watchdog & taskbar mini-bar | `Python` `Win32 API` |
+| [**Drox Screen Studio**](https://github.com/AbdulMoizAns/drox) | GPU-accelerated screen annotation, whiteboard & synchronized FFmpeg recorder | `Python` `PyQt6` `FFmpeg` |
+| [**ALPHA Typing Assistant**](https://github.com/AbdulMoizAns/typing-assistant) | Offline AI system-wide next-word predictor & autocomplete for Windows | `Python` `NLP` `pynput` |
+
+🌐 **Portfolio:** [abdulmoizans.netlify.app](https://abdulmoizans.netlify.app/) · 💼 **LinkedIn:** [abdul-moiz-ansari](https://www.linkedin.com/in/abdul-moiz-ansari-91a132234)
