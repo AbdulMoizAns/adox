@@ -21,6 +21,7 @@ adox/
 ├── options.html / options.css / options.js
 ├── lib/shared.js              # Shared validation and DNR rule-building helpers
 ├── icons/icon16.png, icon48.png, icon128.png
+├── LICENSE                    # MIT license
 └── README.md
 ```
 
@@ -213,3 +214,9 @@ The extension is loaded unpacked in real Chromium (Microsoft Edge 159, Manifest 
 Things specifically verified in-browser: background service worker active & seeding defaults, popup renders without errors, ad script/pixel blocked with `ERR_BLOCKED_BY_CLIENT`, cosmetic + overlay styles injected, external anchor warning modal with **Block / Allow this site / Allow once**, auto-popup modal + ad-popup toast, user-gesture popup flow, instant and 1–2 s meta refresh cancellation (including on a still-streaming document), slow meta refresh left untouched, known ad redirect domain blocked at `main_frame`, notification prompt/notification suppression, dynamic overlay hiding, global OFF/ON, cosmetic toggle, whitelist dynamic allow rules, custom rule block/validation, options UI (chips, textarea, toggles, export, reset), and stats `getMatchedRules` activeTab behavior.
 
 The E2E harness is a developer test (kept outside the shipped extension folder, in the temp directory); it is not required at runtime.
+
+---
+
+## 12. License
+
+[MIT](LICENSE) © 2026 Abdul Moiz Ansari
