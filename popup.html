@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Simple Ad Blocker</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <img src="icons/icon48.png" alt="" width="28" height="28">
+      <div>
+        <h1>Simple Ad Blocker</h1>
+        <p class="subtitle">Private, local ad &amp; tracker blocking</p>
+      </div>
+    </div>
+    <span id="statusPill" class="pill pill--on">ON</span>
+  </header>
+
+  <main>
+    <section class="card site-card" aria-labelledby="siteLabel">
+      <span id="siteLabel" class="card-label">Current site</span>
+      <div id="hostname" class="hostname">Detecting…</div>
+      <p id="siteNote" class="site-note" hidden></p>
+    </section>
+
+    <section class="card controls" aria-label="Blocking controls">
+      <div class="control-row">
+        <div class="control-text">
+          <label for="globalToggle" class="control-title">Blocker enabled</label>
+          <span class="control-desc">Apply rules across all sites</span>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="globalToggle" aria-label="Blocker enabled">
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="control-row">
+        <div class="control-text">
+          <label for="siteToggle" class="control-title">Disable on this site</label>
+          <span id="siteToggleDesc" class="control-desc">Whitelist the current hostname</span>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="siteToggle" aria-label="Disable on this site">
+          <span class="slider"></span>
+        </label>
+      </div>
+    </section>
+
+    <section class="card stats" aria-labelledby="statsLabel">
+      <span id="statsLabel" class="card-label">Blocked requests <span class="approx-tag">approx.</span></span>
+      <div class="stats-grid">
+        <div class="stat">
+          <span id="tabBlocked" class="stat-value">—</span>
+          <span class="stat-caption">This tab (recent)</span>
+        </div>
+        <div class="stat">
+          <span id="totalBlocked" class="stat-value">—</span>
+          <span class="stat-caption">Recorded total</span>
+        </div>
+      </div>
+      <p class="stats-note">Counts are best-effort estimates from recent rule matches on visited tabs.</p>
+    </section>
+
+    <p id="statusMessage" class="status-message" role="status" aria-live="polite"></p>
+  </main>
+
+  <footer class="footer">
+    <button id="optionsBtn" type="button" class="btn btn--primary">Open Options</button>
+  </footer>
+
+  <script src="lib/shared.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

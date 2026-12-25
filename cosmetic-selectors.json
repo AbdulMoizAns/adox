@@ -1,0 +1,13 @@
+[
+  "[id^=\"google_ads_iframe\"]",
+  "[id^=\"div-gpt-ad-\"]",
+  "[id^=\"ad-\"], [id^=\"ad_\"]",
+  "[class^=\"ad-\"], [class*=\" ad-\"]",
+  "[class^=\"ads-\"], [class*=\" ads-\"]",
+  "[class*=\"advertisement\"]",
+  "[class*=\"ad-banner\"], [class*=\"ad-container\"], [class*=\"ad-slot\"], [class*=\"ad-wrapper\"]",
+  "[data-ad-slot], [data-ad-client], [data-ad-format]",
+  "ins.adsbygoogle",
+  "iframe[src*=\"googlesyndication.com\"], iframe[src*=\"doubleclick.net\"], iframe[src*=\"adservice.google.com\"]",
+  "[aria-label=\"Advertisement\"], [aria-label=\"Sponsored Advertisement\"]"
+]

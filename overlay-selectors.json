@@ -1,0 +1,10 @@
+[
+  "[id*=\"interstitial\"], [class*=\"ad-interstitial\"], [class*=\"interstitial-ad\"]",
+  "[id*=\"ad-overlay\"], [class*=\"ad-overlay\"], [data-ad-overlay]",
+  "[class*=\"ad-popup\"], [id*=\"ad-popup\"], [data-ad-popup]",
+  "[class*=\"clickjack\"], [id*=\"clickjack\"], [data-clickjack]",
+  "[class*=\"ad-backdrop\"], [id*=\"ad-backdrop\"]",
+  "[id^=\"google_ads_iframe\"], [id^=\"div-gpt-ad-\"]",
+  "[class*=\"onesignal-slidedown\"], [id*=\"onesignal-slidedown\"]",
+  "[class*=\"push-notification-prompt\"], [class*=\"notification-permission-prompt\"]"
+]

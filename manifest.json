@@ -1,0 +1,78 @@
+{
+  "manifest_version": 3,
+  "name": "Simple Ad Blocker",
+  "version": "1.0.0",
+  "description": "A lightweight, privacy-friendly ad and tracker blocker built with the declarativeNetRequest API.",
+  "minimum_chrome_version": "120",
+
+  "background": {
+    "service_worker": "background.js"
+  },
+
+  "permissions": [
+    "declarativeNetRequest",
+    "storage",
+    "activeTab"
+  ],
+
+  "action": {
+    "default_title": "Simple Ad Blocker",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+
+  "options_page": "options.html",
+
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "ruleset_core",
+        "enabled": true,
+        "path": "rules.json"
+      }
+    ]
+  },
+
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["main-guard.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    },
+    {
+      "matches": ["<all_urls>"],
+      "js": ["navigation-guard.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "cosmetic-selectors.json",
+        "overlay-selectors.json",
+        "protection-config.json"
+      ],
+      "matches": ["<all_urls>"]
+    }
+  ]
+}

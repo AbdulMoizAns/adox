@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Simple Ad Blocker — Options</title>
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <div class="page">
+    <header class="header">
+      <img src="icons/icon48.png" alt="" width="40" height="40">
+      <div class="header-text">
+        <h1>Simple Ad Blocker</h1>
+        <p>All settings are stored locally in your browser. No data leaves your device.</p>
+      </div>
+    </header>
+
+    <div id="globalStatus" class="global-status" role="status" aria-live="polite"></div>
+
+    <section class="panel" aria-labelledby="generalHeading">
+      <h2 id="generalHeading">General</h2>
+      <div class="setting-row">
+        <div>
+          <label class="setting-title" for="enabledToggle">Enable blocker</label>
+          <p class="setting-desc">Turns off all static and dynamic blocking rules globally.</p>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="enabledToggle">
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="setting-row">
+        <div>
+          <label class="setting-title" for="cosmeticToggle">Cosmetic filtering</label>
+          <p class="setting-desc">Hide common ad containers using a small, conservative CSS selector list. Does not apply on whitelisted sites.</p>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="cosmeticToggle">
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="setting-row">
+        <div>
+          <label class="setting-title" for="navigationToggle">Navigation &amp; link protection</label>
+          <p class="setting-desc">Warn before external anchor clicks and deep links, auto-block known ad-domain clicks, and block automatic popups / rapid third-party redirects. Whitelisted sites are exempt.</p>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="navigationToggle">
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="setting-row">
+        <div>
+          <label class="setting-title" for="overlayToggle">Overlay &amp; interstitial protection</label>
+          <p class="setting-desc">Hide dynamically inserted ad overlays, interstitials, clickjacking layers, and in-page push-prompt widgets using CSS plus a throttled MutationObserver.</p>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="overlayToggle">
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="setting-row">
+        <div>
+          <label class="setting-title" for="notificationToggle">Notification prompt protection</label>
+          <p class="setting-desc">Suppress unsolicited Notification.requestPermission prompts and site push notifications; warn on user-triggered permission requests.</p>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="notificationToggle">
+          <span class="slider"></span>
+        </label>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="whitelistHeading">
+      <h2 id="whitelistHeading">Whitelist</h2>
+      <p class="setting-desc">Requests originating from these domains (and their subdomains) are never blocked. Use a comma or newlines to add several at once.</p>
+      <form id="whitelistForm" class="inline-form" novalidate>
+        <label class="sr-only" for="domainInput">Domain to whitelist</label>
+        <input id="domainInput" type="text" placeholder="example.com" autocomplete="off" spellcheck="false">
+        <button type="submit" class="btn btn--primary">Add domain</button>
+      </form>
+      <p id="whitelistError" class="error-text" role="alert"></p>
+      <ul id="whitelistList" class="domain-list" aria-label="Whitelisted domains"></ul>
+    </section>
+
+    <section class="panel" aria-labelledby="customHeading">
+      <h2 id="customHeading">Custom blocking rules</h2>
+      <p class="setting-desc">One rule per line. Lines starting with <code>#</code> or <code>!</code> are comments.</p>
+      <ul class="syntax-list">
+        <li><code>ads.example.com</code> — block requests to a domain and its subdomains</li>
+        <li><code>||tracker.example.net^</code> — declarativeNetRequest URL filter</li>
+        <li><code>https://example.com/ads/*</code> — block URLs matching a prefix</li>
+        <li><code>/banner/creative.js</code> — URL substring / wildcard pattern</li>
+      </ul>
+      <label class="sr-only" for="customRulesInput">Custom rules</label>
+      <textarea id="customRulesInput" rows="8" spellcheck="false" placeholder="# Example:&#10;ads.example.com&#10;||tracker.example.net^"></textarea>
+      <div class="rule-meta">
+        <span id="ruleCount"></span>
+        <button id="saveRulesBtn" type="button" class="btn btn--primary">Save custom rules</button>
+      </div>
+      <p id="customRulesError" class="error-text" role="alert"></p>
+      <p id="customRulesStatus" class="success-text" role="status"></p>
+    </section>
+
+    <section class="panel" aria-labelledby="dataHeading">
+      <h2 id="dataHeading">Import / Export</h2>
+      <p class="setting-desc">Export or import settings as JSON. Importing replaces all current settings.</p>
+      <div class="button-row">
+        <button id="exportBtn" type="button" class="btn">Export settings (JSON)</button>
+        <label class="btn file-label" for="importFile">Import settings (JSON)</label>
+        <input id="importFile" type="file" accept="application/json,.json" class="sr-only">
+      </div>
+      <p id="dataError" class="error-text" role="alert"></p>
+      <p id="dataStatus" class="success-text" role="status"></p>
+    </section>
+
+    <section class="panel panel--danger" aria-labelledby="resetHeading">
+      <h2 id="resetHeading">Reset</h2>
+      <p class="setting-desc">Restore default settings and clear the whitelist and custom rules.</p>
+      <button id="resetBtn" type="button" class="btn btn--danger">Reset to defaults</button>
+    </section>
+  </div>
+
+  <script src="lib/shared.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>

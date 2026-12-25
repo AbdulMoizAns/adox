@@ -1,0 +1,10 @@
+# Browser-generated unpacked-extension cache (Chrome/Edge ruleset index)
+_metadata/
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+.idea/
+.vscode/
