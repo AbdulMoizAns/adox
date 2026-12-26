@@ -10,6 +10,13 @@
  *
  * Communicates with the isolated-world navigation-guard.js via window.postMessage
  * using a per-document channel token. It never uses eval or dynamic code injection.
+ *
+ * Performance: declared top-frame only and scoped to http/https pages (never
+ * iframes, chrome://, file://, ftp:// or extension pages). It only installs
+ * passive wrappers and a message listener; no polling, DOM scanning or storage
+ * access happens here, so the cost on pages that never call the guarded APIs is
+ * just a few function objects. Settings arrive once through SAB_CONFIG and live
+ * in memory; SYNC_CONFIG is the pre-handshake default.
  */
 (function () {
   'use strict';
@@ -47,6 +54,11 @@
     ]
   };
   let config = Object.assign({}, SYNC_CONFIG);
+  let knownAdSet = new Set(config.knownAdDomains);
+
+  function refreshKnownAds() {
+    knownAdSet = new Set((config.knownAdDomains || []).map(d => String(d).toLowerCase()));
+  }
 
   const pending = new Map(); // id -> { allow, deny }
   let nextId = 1;
@@ -119,8 +131,15 @@
 
   function isKnownAd(url) {
     if (!url) return false;
-    const host = url.hostname.toLowerCase();
-    return config.knownAdDomains.some(d => host === d || host.endsWith('.' + d));
+    // O(number of labels) lookups against a Set instead of scanning the full domain list.
+    let host = url.hostname.toLowerCase();
+    while (host) {
+      if (knownAdSet.has(host)) return true;
+      const dot = host.indexOf('.');
+      if (dot === -1) break;
+      host = host.slice(dot + 1);
+    }
+    return false;
   }
 
   function hasGesture() {
@@ -249,6 +268,7 @@
       const firstConfig = !channel;
       channel = domChannel;
       config = Object.assign({}, config, data.config || {});
+      refreshKnownAds();
 
       if (firstConfig) {
         const exempt = !config.enabled || isWhitelisted(location.hostname, config.whitelist);

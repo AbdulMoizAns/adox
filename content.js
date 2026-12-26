@@ -1,8 +1,18 @@
 /**
- * Cosmetic filtering + overlay/interstitial guard (isolated world, top frame).
- * Injects CSS from cosmetic-selectors.json and overlay-selectors.json, and uses a
- * throttled MutationObserver to hide dynamically inserted ad overlays /
- * clickjacking layers that match conservative heuristics.
+ * Cosmetic filtering + overlay/interstitial guard (isolated world, top frame,
+ * http/https pages only, runs at document_idle).
+ *
+ * Performance design:
+ * - Cosmetic hiding is pure CSS (a tiny injected stylesheet), applied once per
+ *   relevant settings change; no JS scanning is done for cosmetic selectors.
+ * - The overlay heuristic MutationObserver watches childList only (never style/
+ *   class/id attributes), pre-filters added nodes with one compiled selector,
+ *   debounces work by 200 ms, caps pending candidates and hidden overlays, and
+ *   disconnects itself when it hits the cap or the overlay guard is turned off.
+ * - Settings are read from chrome.storage.local once per page and then kept in
+ *   memory (updated through chrome.storage.onChanged). JSON config/selectors are
+ *   fetched only when the page is active, so disabled / whitelisted pages do no
+ *   JSON fetch and inject no styles.
  */
 (function () {
   'use strict';
@@ -10,6 +20,11 @@
   const STORAGE_KEY = 'settings';
   const COSMETIC_STYLE_ID = 'simple-ad-blocker-cosmetic-style';
   const OVERLAY_STYLE_ID = 'simple-ad-blocker-overlay-style';
+  const SCAN_DEBOUNCE_MS = 200;
+  const MAX_PENDING_CANDIDATES = 80;
+  const MAX_HIDDEN_OVERLAYS = 25;
+  const EMBED_SELECTOR = 'ins.adsbygoogle, iframe[src*="googlesyndication.com"], iframe[src*="doubleclick.net"], [data-ad-slot]';
+
   // Local fallbacks so cosmetic filtering still applies even before the service
   // worker has seeded storage (e.g. the very first page loaded after install).
   const DEFAULT_SETTINGS = Object.freeze({
@@ -20,11 +35,15 @@
   });
 
   let config = { overlayAdMarkers: [], pushPromptMarkers: [], knownAdDomains: [] };
+  let configPromise = null;
   const selectorPromises = {};
   const pendingScan = new Set();
   const hiddenNodes = new Set();
-  let scheduled = false;
+  let scanTimer = null;
   let overlayObserver = null;
+  let candidateSelector = EMBED_SELECTOR;
+  let updateSeq = 0;
+  let lastRelevanceKey = '';
 
   function loadJson(file) {
     if (!selectorPromises[file]) {
@@ -52,7 +71,7 @@
     if (existing) existing.remove();
   }
 
-  async function applyStyle(id, selectors) {
+  function applyStyle(id, selectors) {
     removeStyle(id);
     if (!Array.isArray(selectors) || !selectors.length || !document.documentElement) return;
 
@@ -82,6 +101,26 @@
     hiddenNodes.clear();
   }
 
+  // Build one compiled selector from the configured markers/embeds. Added nodes are
+  // matched against it natively, so non-candidate DOM churn costs a single matches()
+  // call instead of queueing every div/section/iframe for JS inspection.
+  function buildCandidateSelector() {
+    const markers = Array.from(new Set([]
+      .concat(config.overlayAdMarkers || [], config.pushPromptMarkers || [])
+      .map(m => String(m || '').toLowerCase())
+      .filter(Boolean)));
+    const parts = [EMBED_SELECTOR];
+    for (const marker of markers.slice(0, 40)) {
+      const quoted = JSON.stringify(marker);
+      parts.push(
+        '[id*=' + quoted + ' i]',
+        '[class*=' + quoted + ' i]',
+        '[aria-label*=' + quoted + ' i]'
+      );
+    }
+    candidateSelector = parts.join(',');
+  }
+
   function hasAdMarker(el) {
     const haystack = [
       el.id || '',
@@ -91,18 +130,16 @@
       el.getAttribute('data-ad-client') || ''
     ].join(' ').toLowerCase();
 
-    if (config.overlayAdMarkers.some(m => haystack.includes(m))) return true;
+    if ((config.overlayAdMarkers || []).some(m => haystack.includes(m))) return true;
     if (/advertisement|sponsored/i.test(haystack)) return true;
-    if (el.querySelector && el.querySelector(
-      'ins.adsbygoogle, iframe[src*="googlesyndication.com"], iframe[src*="doubleclick.net"], [data-ad-slot]'
-    )) return true;
+    if (el.querySelector && el.querySelector(EMBED_SELECTOR)) return true;
     return false;
   }
 
   function hasPushPromptMarker(el) {
     const haystack = ((el.id || '') + ' ' +
       (typeof el.className === 'string' ? el.className : '')).toLowerCase();
-    return config.pushPromptMarkers.some(m => haystack.includes(m));
+    return (config.pushPromptMarkers || []).some(m => haystack.includes(m));
   }
 
   function isLikelyAdOverlay(el) {
@@ -129,16 +166,68 @@
     return (rect.width * rect.height) / viewportArea >= 0.2;
   }
 
-  function processPending() {
-    scheduled = false;
-    if (hiddenNodes.size >= 25) {
-      pendingScan.clear();
-      return;
+  function disconnectOverlayObserver() {
+    if (overlayObserver) {
+      overlayObserver.disconnect();
+      overlayObserver = null;
     }
+    if (scanTimer) {
+      clearTimeout(scanTimer);
+      scanTimer = null;
+    }
+    pendingScan.clear();
+  }
+
+  function stopOverlayObserver() {
+    disconnectOverlayObserver();
+    restoreHiddenNodes();
+  }
+
+  function enqueueCandidate(el) {
+    if (!el || el.nodeType !== 1 || pendingScan.size >= MAX_PENDING_CANDIDATES) return;
+    if (el.dataset && el.dataset.sabOverlayHidden) return;
+    pendingScan.add(el);
+  }
+
+  function queueAddedNode(node) {
+    if (!node || node.nodeType !== 1) return;
+    if (hiddenNodes.size >= MAX_HIDDEN_OVERLAYS) return;
+
+    if (node.matches && node.matches(candidateSelector)) {
+      enqueueCandidate(node);
+      if (node.matches(EMBED_SELECTOR)) {
+        const wrapper = node.closest('div, section, aside');
+        if (wrapper) enqueueCandidate(wrapper);
+      }
+    }
+    // Leaf nodes (the common case for DOM churn) cannot contain descendant candidates.
+    if (node.firstElementChild && node.querySelectorAll) {
+      const found = node.querySelectorAll(candidateSelector);
+      const limit = Math.min(found.length, 20);
+      for (let i = 0; i < limit; i++) {
+        const candidate = found[i];
+        enqueueCandidate(candidate);
+        if (candidate.matches(EMBED_SELECTOR)) {
+          const wrapper = candidate.closest('div, section, aside');
+          if (wrapper) enqueueCandidate(wrapper);
+        }
+      }
+    }
+  }
+
+  function scheduleScan() {
+    if (scanTimer) return;
+    scanTimer = setTimeout(processPending, SCAN_DEBOUNCE_MS);
+  }
+
+  function processPending() {
+    scanTimer = null;
+    if (!pendingScan.size) return;
+
     let processed = 0;
     for (const el of Array.from(pendingScan)) {
       pendingScan.delete(el);
-      if (!el.isConnected || hiddenNodes.size >= 25) continue;
+      if (!el.isConnected || hiddenNodes.size >= MAX_HIDDEN_OVERLAYS) continue;
       if (isLikelyAdOverlay(el)) {
         el.style.setProperty('display', 'none', 'important');
         el.dataset.sabOverlayHidden = '1';
@@ -146,66 +235,77 @@
       }
       if (++processed >= 60) break;
     }
-  }
 
-  function scheduleScan(el) {
-    if (!el || el.nodeType !== 1) return;
-    if (el.dataset && el.dataset.sabOverlayHidden) return;
-    pendingScan.add(el);
-    if (!scheduled) {
-      scheduled = true;
-      requestAnimationFrame(processPending);
+    if (hiddenNodes.size >= MAX_HIDDEN_OVERLAYS) {
+      // Cap reached: no more overlays will be touched, so stop observing.
+      disconnectOverlayObserver();
+      return;
     }
+    if (pendingScan.size) scheduleScan();
   }
 
   function startOverlayObserver() {
     if (overlayObserver) return;
     overlayObserver = new MutationObserver(mutations => {
+      if (!overlayObserver) return;
       for (const m of mutations) {
-        for (const node of m.addedNodes) {
-          scheduleScan(node);
-          if (node.querySelectorAll) {
-            node.querySelectorAll('div, section, aside, iframe, ins').forEach(scheduleScan);
-          }
-        }
-        if (m.type === 'attributes' && m.target && m.target.nodeType === 1) {
-          scheduleScan(m.target);
-        }
+        const added = m.addedNodes;
+        for (let i = 0; i < added.length; i++) queueAddedNode(added[i]);
       }
+      if (pendingScan.size) scheduleScan();
     });
     overlayObserver.observe(document.documentElement || document, {
       childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['style', 'class', 'id']
+      subtree: true
     });
   }
 
-  function stopOverlayObserver() {
-    if (overlayObserver) {
-      overlayObserver.disconnect();
-      overlayObserver = null;
-    }
-    pendingScan.clear();
-    scheduled = false;
-    restoreHiddenNodes();
+  async function ensureConfig() {
+    if (configPromise) return configPromise;
+    configPromise = loadJson('protection-config.json').then(loaded => {
+      if (loaded && !Array.isArray(loaded)) config = Object.assign({}, config, loaded);
+      buildCandidateSelector();
+      return config;
+    });
+    return configPromise;
+  }
+
+  // Only settings that can change what this page does trigger DOM/CSS work.
+  // Unrelated changes (e.g. editing customRules) are ignored by the content script.
+  function relevanceKey(settings) {
+    return [
+      settings.enabled ? '1' : '0',
+      settings.cosmeticEnabled !== false ? '1' : '0',
+      settings.overlayGuardEnabled !== false ? '1' : '0',
+      isWhitelisted(location.hostname, settings.whitelist) ? '1' : '0'
+    ].join('|');
   }
 
   async function update(settings) {
+    const key = relevanceKey(settings);
+    if (key === lastRelevanceKey) return;
+    lastRelevanceKey = key;
+    const seq = ++updateSeq;
+
     const allowedPage = /^https?:\/\//i.test(location.href);
-    const active = Boolean(settings && settings.enabled && allowedPage &&
+    const active = Boolean(settings.enabled && allowedPage &&
       !isWhitelisted(location.hostname, settings.whitelist));
     const cosmeticActive = active && settings.cosmeticEnabled !== false;
     const overlayActive = active && settings.overlayGuardEnabled !== false;
 
     if (cosmeticActive) {
-      await applyStyle(COSMETIC_STYLE_ID, await loadJson('cosmetic-selectors.json'));
+      const cosmeticSelectors = await loadJson('cosmetic-selectors.json');
+      if (seq !== updateSeq) return;
+      applyStyle(COSMETIC_STYLE_ID, cosmeticSelectors);
     } else {
       removeStyle(COSMETIC_STYLE_ID);
     }
 
     if (overlayActive) {
-      await applyStyle(OVERLAY_STYLE_ID, await loadJson('overlay-selectors.json'));
+      await ensureConfig();
+      const overlaySelectors = await loadJson('overlay-selectors.json');
+      if (seq !== updateSeq) return;
+      applyStyle(OVERLAY_STYLE_ID, overlaySelectors);
       startOverlayObserver();
     } else {
       removeStyle(OVERLAY_STYLE_ID);
@@ -214,10 +314,10 @@
   }
 
   async function init() {
+    let stored = {};
     try {
-      config = Object.assign({}, config, await loadJson('protection-config.json'));
+      stored = await chrome.storage.local.get(STORAGE_KEY);
     } catch (_) {}
-    const stored = await chrome.storage.local.get(STORAGE_KEY);
     await update(Object.assign({}, DEFAULT_SETTINGS, stored[STORAGE_KEY] || {}));
   }
 

@@ -1,11 +1,31 @@
 /**
  * Options page controller: manages whitelist, custom rules, import/export,
  * cosmetic filtering, and reset. All writes go through the background worker.
+ *
+ * Performance: loaded with `defer` and only on the options page. The shared
+ * validation/rule helpers (lib/shared.js) are lazy-loaded with dynamic import()
+ * on the first action that needs them (adding a domain / saving custom rules),
+ * so opening Options never parses or executes that code up front. Import/export
+ * work also runs only on demand.
  */
 (function () {
   'use strict';
 
-  const S = globalThis.AdBlockShared;
+  let sharedPromise = null;
+  function loadShared() {
+    if (globalThis.AdBlockShared) return Promise.resolve(globalThis.AdBlockShared);
+    if (!sharedPromise) {
+      sharedPromise = import('./lib/shared.js').then(() => {
+        if (!globalThis.AdBlockShared) throw new Error('Shared helpers failed to load.');
+        return globalThis.AdBlockShared;
+      }).catch(err => {
+        sharedPromise = null;
+        throw err;
+      });
+    }
+    return sharedPromise;
+  }
+
   const $ = id => document.getElementById(id);
   const els = {
     globalStatus: $('globalStatus'),
@@ -142,6 +162,7 @@
 
     const domains = new Set(currentState ? currentState.settings.whitelist : []);
     try {
+      const S = await loadShared();
       rawEntries.forEach(entry => domains.add(S.parseHostname(entry)));
     } catch (err) {
       showError(els.whitelistError, err.message);
@@ -166,6 +187,13 @@
     showError(els.customRulesStatus, '');
 
     const text = els.customRulesInput.value;
+    let S;
+    try {
+      S = await loadShared();
+    } catch (err) {
+      showError(els.customRulesError, 'Could not load rule helpers: ' + err.message);
+      return;
+    }
     const parsed = S.parseCustomRules(text);
     if (parsed.errors.length) {
       showError(els.customRulesError, parsed.errors

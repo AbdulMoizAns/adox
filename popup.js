@@ -1,11 +1,14 @@
 /**
  * Popup controller: reads the active tab, reflects settings, and forwards
  * user actions to the background service worker.
+ *
+ * Performance: loaded with `defer` and only on the popup page; keeps the last
+ * state in memory so toggles do not re-fetch it, and defers the stats query
+ * (COLLECT_MATCHES) to idle time so the popup paints/becomes interactive first.
  */
 (function () {
   'use strict';
 
-  const S = globalThis.AdBlockShared;
   const els = {
     statusPill: document.getElementById('statusPill'),
     hostname: document.getElementById('hostname'),
@@ -21,6 +24,21 @@
 
   let activeTab = null;
   let currentHostname = '';
+  let currentState = null;
+
+  function isWhitelisted(hostname, whitelist) {
+    const host = String(hostname || '').toLowerCase();
+    if (!host || !Array.isArray(whitelist)) return false;
+    return whitelist.some(d => host === d || host.endsWith('.' + d));
+  }
+
+  function whenIdle(callback) {
+    if (typeof window.requestIdleCallback === 'function') {
+      window.requestIdleCallback(callback, { timeout: 500 });
+    } else {
+      setTimeout(callback, 0);
+    }
+  }
 
   function sendMessage(message) {
     return new Promise((resolve, reject) => {
@@ -44,12 +62,13 @@
   }
 
   function render(state) {
+    currentState = state;
     const enabled = Boolean(state.settings.enabled);
     els.globalToggle.checked = enabled;
     els.statusPill.textContent = enabled ? 'ON' : 'OFF';
     els.statusPill.className = 'pill ' + (enabled ? 'pill--on' : 'pill--off');
 
-    const whitelisted = Boolean(currentHostname) && S.isWhitelisted(currentHostname, state.settings.whitelist);
+    const whitelisted = Boolean(currentHostname) && isWhitelisted(currentHostname, state.settings.whitelist);
     els.siteToggle.checked = whitelisted;
     els.siteToggle.disabled = !currentHostname || !enabled;
     els.siteToggleDesc.textContent = currentHostname
@@ -115,8 +134,10 @@
     }
 
     const state = await refreshState();
-    if (state) renderStats({ totalBlocked: state.stats.totalBlocked });
-    await refreshStats();
+    if (state) {
+      renderStats({ totalBlocked: state.stats.totalBlocked });
+      whenIdle(refreshStats);
+    }
   }
 
   els.globalToggle.addEventListener('change', async () => {
@@ -134,9 +155,13 @@
   els.siteToggle.addEventListener('change', async () => {
     if (!currentHostname) return;
     setStatus('');
-    const state = await refreshState();
-    if (!state) return;
-    const next = new Set(state.settings.whitelist);
+    // Use the in-memory state; only fetch if the popup somehow never loaded it.
+    if (!currentState) await refreshState();
+    if (!currentState) {
+      els.siteToggle.checked = false;
+      return;
+    }
+    const next = new Set(currentState.settings.whitelist);
     if (els.siteToggle.checked) {
       next.add(currentHostname);
     } else {
@@ -145,7 +170,7 @@
     const updated = await sendMessage({ type: 'SET_WHITELIST', value: Array.from(next) });
     if (!updated || !updated.ok) {
       setStatus('Error: ' + (updated && updated.error ? updated.error : 'Could not update whitelist.'));
-      render(state);
+      render(currentState);
       return;
     }
     render(updated);

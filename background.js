@@ -1,6 +1,15 @@
 /**
  * Background service worker: owns settings persistence, DNR rule synchronization,
  * and the best-effort blocked-request counter.
+ *
+ * Performance design:
+ * - Settings/stats are cached in memory after the first storage read and kept
+ *   fresh through chrome.storage.onChanged, so popup/options messages do not hit
+ *   chrome.storage.local on every call.
+ * - DNR syncs are serialized and coalesced: rule-relevant storage changes that
+ *   were already applied by a message handler do not trigger a second sync.
+ * - Dynamic rules are minimal and regex-free (2 allow rules per whitelisted
+ *   domain + 1 block rule per custom rule).
  */
 importScripts('lib/shared.js');
 
@@ -10,19 +19,53 @@ const dnr = chrome.declarativeNetRequest;
 // Serialize rule updates so rapid toggles cannot interleave and leave DNR out of sync.
 let syncChain = Promise.resolve();
 
-async function readState() {
-  const stored = await chrome.storage.local.get([S.STORAGE_KEY_SETTINGS, S.STORAGE_KEY_STATS]);
-  const settings = Object.assign({}, S.DEFAULT_SETTINGS, stored[S.STORAGE_KEY_SETTINGS] || {});
-  const stats = Object.assign({}, S.DEFAULT_STATS, stored[S.STORAGE_KEY_STATS] || {});
-  return { settings, stats };
+// --- In-memory caches (rebuilt from storage after a service-worker wake-up) ---
+let settingsCache = null;
+let statsCache = null;
+let syncedRulesKey = '';
+let pendingStorageSync = null;
+
+function normalizeSettings(raw) {
+  return Object.assign({}, S.DEFAULT_SETTINGS, raw || {});
+}
+
+function normalizeStats(raw) {
+  return Object.assign({}, S.DEFAULT_STATS, raw || {});
+}
+
+// Only these settings affect DNR rules; cosmetic/guard toggles are content-only.
+function rulesKeyOf(settings) {
+  return settings.enabled + '|' + JSON.stringify(settings.whitelist) + '|' + JSON.stringify(settings.customRules);
+}
+
+async function getSettings() {
+  if (!settingsCache) {
+    const stored = await chrome.storage.local.get(S.STORAGE_KEY_SETTINGS);
+    settingsCache = normalizeSettings(stored[S.STORAGE_KEY_SETTINGS]);
+  }
+  return settingsCache;
+}
+
+async function getStats() {
+  if (!statsCache) {
+    const stored = await chrome.storage.local.get(S.STORAGE_KEY_STATS);
+    statsCache = normalizeStats(stored[S.STORAGE_KEY_STATS]);
+  }
+  return statsCache;
 }
 
 async function writeSettings(settings) {
+  settingsCache = settings;
   await chrome.storage.local.set({ [S.STORAGE_KEY_SETTINGS]: settings });
 }
 
+async function writeStats(stats) {
+  statsCache = stats;
+  await chrome.storage.local.set({ [S.STORAGE_KEY_STATS]: stats });
+}
+
 async function applyRules() {
-  const { settings } = await readState();
+  const settings = await getSettings();
 
   // 1. Enable/disable the packaged static ruleset according to the global switch.
   const enabledRulesets = await dnr.getEnabledRulesets();
@@ -40,6 +83,7 @@ async function applyRules() {
   const removeRuleIds = existing.map(rule => rule.id);
   await dnr.updateDynamicRules({ removeRuleIds, addRules: desired });
 
+  syncedRulesKey = rulesKeyOf(settings);
   return desired.length;
 }
 
@@ -51,7 +95,8 @@ function syncRules() {
 }
 
 async function getStatePayload() {
-  const { settings, stats } = await readState();
+  const settings = await getSettings();
+  const stats = await getStats();
   const dynamicRules = await dnr.getDynamicRules();
   const enabledRulesets = await dnr.getEnabledRulesets();
   return {
@@ -72,7 +117,7 @@ async function getStatePayload() {
  * a lower-bound estimate rather than an exact total.
  */
 async function collectMatches(tabId) {
-  const { stats } = await readState();
+  const stats = await getStats();
   const filter = { tabId };
   if (stats.lastMatchedTimestamp > 0) {
     filter.minTimeStamp = stats.lastMatchedTimestamp;
@@ -111,7 +156,7 @@ async function collectMatches(tabId) {
     lastMatchedTimestamp: maxTimestamp,
     recentKeys
   };
-  await chrome.storage.local.set({ [S.STORAGE_KEY_STATS]: updatedStats });
+  await writeStats(updatedStats);
 
   try {
     chrome.action.setBadgeBackgroundColor({ color: '#3b82f6' });
@@ -142,7 +187,7 @@ async function handleMessage(message) {
         return await getStatePayload();
 
       case 'SET_ENABLED': {
-        const { settings } = await readState();
+        const settings = Object.assign({}, await getSettings());
         settings.enabled = Boolean(message.value);
         await writeSettings(settings);
         await syncRules();
@@ -150,7 +195,7 @@ async function handleMessage(message) {
       }
 
       case 'SET_COSMETIC': {
-        const { settings } = await readState();
+        const settings = Object.assign({}, await getSettings());
         settings.cosmeticEnabled = Boolean(message.value);
         await writeSettings(settings);
         return await getStatePayload();
@@ -162,7 +207,7 @@ async function handleMessage(message) {
           'overlayGuardEnabled', 'notificationGuardEnabled'
         ];
         if (!allowedKeys.includes(message.key)) throw new Error('Unknown setting: ' + message.key);
-        const { settings } = await readState();
+        const settings = Object.assign({}, await getSettings());
         settings[message.key] = Boolean(message.value);
         await writeSettings(settings);
         return await getStatePayload();
@@ -179,7 +224,7 @@ async function handleMessage(message) {
             domains.push(domain);
           }
         });
-        const { settings } = await readState();
+        const settings = Object.assign({}, await getSettings());
         const needed = domains.length * 2 + settings.customRules.length;
         if (needed > S.getDynamicRuleLimit()) {
           throw new Error('Too many rules: ' + needed + ' exceeds the Chrome limit of ' + S.getDynamicRuleLimit() + '.');
@@ -195,7 +240,7 @@ async function handleMessage(message) {
         if (parsed.errors.length) {
           return { ok: false, errors: parsed.errors, error: 'Invalid custom rules.' };
         }
-        const { settings } = await readState();
+        const settings = Object.assign({}, await getSettings());
         const needed = settings.whitelist.length * 2 + parsed.rules.length;
         if (needed > S.getDynamicRuleLimit()) {
           return {
@@ -238,9 +283,11 @@ chrome.runtime.onInstalled.addListener(async details => {
   const stored = await chrome.storage.local.get(S.STORAGE_KEY_SETTINGS);
   if (!stored[S.STORAGE_KEY_SETTINGS]) {
     await writeSettings(Object.assign({}, S.DEFAULT_SETTINGS));
+  } else {
+    settingsCache = normalizeSettings(stored[S.STORAGE_KEY_SETTINGS]);
   }
   if (details.reason === 'install') {
-    await chrome.storage.local.set({ [S.STORAGE_KEY_STATS]: Object.assign({}, S.DEFAULT_STATS) });
+    await writeStats(Object.assign({}, S.DEFAULT_STATS));
   }
   await syncRules();
 });
@@ -251,8 +298,21 @@ chrome.runtime.onStartup.addListener(() => {
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes[S.STORAGE_KEY_SETTINGS]) {
-    syncRules();
+  if (area !== 'local') return;
+
+  if (changes[S.STORAGE_KEY_SETTINGS]) {
+    settingsCache = normalizeSettings(changes[S.STORAGE_KEY_SETTINGS].newValue);
+    // Message handlers already sync synchronously before replying. This coalesced
+    // follow-up only runs for external/direct storage edits that are not yet applied.
+    if (pendingStorageSync) clearTimeout(pendingStorageSync);
+    pendingStorageSync = setTimeout(() => {
+      pendingStorageSync = null;
+      if (settingsCache && rulesKeyOf(settingsCache) !== syncedRulesKey) syncRules();
+    }, 60);
+  }
+
+  if (changes[S.STORAGE_KEY_STATS]) {
+    statsCache = normalizeStats(changes[S.STORAGE_KEY_STATS].newValue);
   }
 });
 

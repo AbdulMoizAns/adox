@@ -1,8 +1,17 @@
 /**
- * Isolated-world navigation guard.
+ * Isolated-world navigation guard (top frame only, http/https pages).
  * Handles capture-phase external link clicks, meta-refresh heuristics, and the
  * Shadow DOM warning/toast UI. Coordinates with main-guard.js over postMessage.
  * All user-provided strings are rendered with textContent (never innerHTML).
+ *
+ * Performance design:
+ * - Declared top-frame only (all_frames: false), so no per-iframe instances.
+ * - Settings are cached in memory and refreshed through chrome.storage.onChanged;
+ *   storage is read once per page load, never in click/message handlers.
+ * - protection-config.json is fetched lazily, and only while the guard is active.
+ * - The meta-refresh MutationObserver is childList-only, filters META nodes in its
+ *   callback, and disconnects a few seconds after window load; the Toast/Modal UI
+ *   DOM is created lazily on first use.
  */
 (function () {
   'use strict';
@@ -13,7 +22,7 @@
     'co.jp', 'or.jp', 'ne.jp', 'com.br', 'com.cn', 'co.in', 'co.nz', 'co.za'
   ]);
 
-  const isTopFrame = window.top === window;
+  const META_OBSERVER_GRACE_MS = 3000;
   const channel = 'sab_' + Math.random().toString(36).slice(2) + '_' + Date.now().toString(36);
 
   // Synchronous defaults so meta-refresh protection is active from document_start,
@@ -56,7 +65,11 @@
   let shadow = null;
   let toastContainer = null;
   let modalContainer = null;
+  let configLoaded = false;
   let configPromise = null;
+  let knownAdSet = new Set(config.knownAdDomains);
+  let metaObserverStopped = false;
+  let metaStopTimer = null;
 
   // --- Helpers -------------------------------------------------------------
   function parseUrl(raw, base) {
@@ -89,12 +102,18 @@
 
   function isKnownAd(url) {
     if (!url) return false;
-    const host = url.hostname.toLowerCase();
-    return config.knownAdDomains.some(d => host === d || host.endsWith('.' + d));
+    let host = url.hostname.toLowerCase();
+    while (host) {
+      if (knownAdSet.has(host)) return true;
+      const dot = host.indexOf('.');
+      if (dot === -1) break;
+      host = host.slice(dot + 1);
+    }
+    return false;
   }
 
   function isSafeScheme(url) {
-    return config.safeSchemes.some(s => url.protocol.toLowerCase() === s.toLowerCase());
+    return (config.safeSchemes || []).some(s => url.protocol.toLowerCase() === s.toLowerCase());
   }
 
   function guardActive() {
@@ -239,14 +258,17 @@
   }
 
   function enqueueWarning(item) {
-    if (!isTopFrame) return;
     queue.push(item);
     if (queue.length > 3) queue.shift();
     pumpQueue();
   }
 
   // --- MAIN-world event handling -------------------------------------------
-  function handleMainEvent(data, targetWindow) {
+  function resolveIntervention(id, allow) {
+    window.postMessage({ channel: channel, type: 'SAB_RESOLVE', id: id, allow: allow }, '*');
+  }
+
+  function handleMainEvent(data) {
     if (data.reason === 'automatic' || data.reason === 'third-party' || data.reason === 'automatic-redirect') {
       const titles = {
         popup: 'Automatic popup blocked',
@@ -265,12 +287,8 @@
         title: titles[data.event] || 'External action blocked',
         message: messages[data.event] || 'An external navigation was intercepted.',
         url: url,
-        onAllow: () => targetWindow.postMessage({
-          channel: data.frameChannel, type: 'SAB_RESOLVE', id: data.id, allow: true
-        }, '*'),
-        onBlock: () => targetWindow.postMessage({
-          channel: data.frameChannel, type: 'SAB_RESOLVE', id: data.id, allow: false
-        }, '*')
+        onAllow: () => resolveIntervention(data.id, true),
+        onBlock: () => resolveIntervention(data.id, false)
       });
     } else if (data.event === 'deeplink') {
       enqueueWarning({
@@ -279,51 +297,22 @@
         title: 'Deep link / custom scheme',
         message: 'This page wants to open an external app or custom protocol.',
         url: data.url || '',
-        onAllow: () => targetWindow.postMessage({
-          channel: data.frameChannel, type: 'SAB_RESOLVE', id: data.id, allow: true
-        }, '*'),
-        onBlock: () => targetWindow.postMessage({
-          channel: data.frameChannel, type: 'SAB_RESOLVE', id: data.id, allow: false
-        }, '*')
+        onAllow: () => resolveIntervention(data.id, true),
+        onBlock: () => resolveIntervention(data.id, false)
       });
     }
   }
 
   window.addEventListener('message', event => {
+    // Only messages this document sent to itself over the per-document channel are trusted.
+    if (event.source !== window) return;
     const data = event.data;
-    if (!data || typeof data !== 'object') return;
+    if (!data || typeof data !== 'object' || data.channel !== channel) return;
 
-    // Forward child-frame MAIN-world events/toasts to the top frame's UI.
-    if (!isTopFrame && data.channel === channel &&
-        (data.type === 'SAB_EVENT' || data.type === 'SAB_TOAST')) {
-      window.parent.postMessage(Object.assign({}, data, {
-        type: data.type === 'SAB_EVENT' ? 'SAB_FORWARD' : 'SAB_TOAST_FORWARD',
-        frameChannel: channel
-      }), '*');
-      return;
-    }
-
-    if (!isTopFrame) return;
-
-    if (data.type === 'SAB_TOAST_FORWARD' && event.source && event.source !== window) {
+    if (data.type === 'SAB_TOAST') {
       showToast(data.message || 'Blocked.');
-      return;
-    }
-
-    if (data.type === 'SAB_FORWARD' && event.source && event.source !== window) {
-      if (typeof data.frameChannel === 'string' && data.frameChannel.startsWith('sab_')) {
-        handleMainEvent(data, event.source);
-      }
-      return;
-    }
-
-    if (event.source === window && data.channel === channel && data.type === 'SAB_TOAST') {
-      showToast(data.message || 'Blocked.');
-      return;
-    }
-
-    if (event.source === window && data.channel === channel && data.type === 'SAB_EVENT') {
-      handleMainEvent(Object.assign({}, data, { frameChannel: channel }), window);
+    } else if (data.type === 'SAB_EVENT') {
+      handleMainEvent(data);
     }
   });
 
@@ -407,9 +396,9 @@
     setTimeout(stop, delayMs - 350);
   }
 
-  // --- Meta refresh detection (top frame only) ----------------------------
+  // --- Meta refresh detection ----------------------------------------------
   function inspectMeta(el) {
-    if (!isTopFrame || !el || el.nodeType !== 1 || el.tagName !== 'META') return;
+    if (!el || el.nodeType !== 1 || el.tagName !== 'META') return;
     const httpEquiv = el.getAttribute('http-equiv') || '';
     if (!/^refresh$/i.test(httpEquiv.trim())) return;
     const content = el.getAttribute('content') || '';
@@ -460,7 +449,7 @@
   }
 
   function scanForMeta(root) {
-    if (!isTopFrame || !guardActive() || !root) return;
+    if (!guardActive() || !root) return;
     if (root.nodeType === 1 && root.tagName === 'META') inspectMeta(root);
     if (root.querySelectorAll) {
       root.querySelectorAll('meta[http-equiv]').forEach(inspectMeta);
@@ -468,14 +457,37 @@
   }
 
   const metaObserver = new MutationObserver(mutations => {
-    if (!guardActive()) return;
+    if (metaObserverStopped || !guardActive()) return;
     for (const m of mutations) {
       for (const node of m.addedNodes) scanForMeta(node);
     }
   });
 
+  // The observer is only needed while the document is parsing/loading and for a
+  // short grace window after load (covers parser-inserted and early script-inserted
+  // meta refreshes). It then disconnects, so idle pages pay zero observer cost.
+  function stopMetaObserver() {
+    if (metaObserverStopped) return;
+    metaObserverStopped = true;
+    if (metaStopTimer) { clearTimeout(metaStopTimer); metaStopTimer = null; }
+    metaObserver.disconnect();
+  }
+
+  function scheduleMetaObserverStop() {
+    if (metaObserverStopped || metaStopTimer) return;
+    const arm = () => {
+      if (metaObserverStopped || metaStopTimer) return;
+      metaStopTimer = setTimeout(stopMetaObserver, META_OBSERVER_GRACE_MS);
+    };
+    if (document.readyState === 'complete') arm();
+    else window.addEventListener('load', arm, { once: true });
+  }
+
   // --- Initialization ------------------------------------------------------
-  function loadConfig() {
+  // protection-config.json is fetched at most once per page and only when the
+  // guard is actually active on this site (skipped for disabled/whitelisted sites).
+  function ensureConfig() {
+    if (configLoaded) return Promise.resolve(config);
     if (!configPromise) {
       configPromise = fetch(chrome.runtime.getURL('protection-config.json'))
         .then(r => r.ok ? r.json() : {})
@@ -484,7 +496,12 @@
           return {};
         });
     }
-    return configPromise;
+    return configPromise.then(loaded => {
+      config = Object.assign({}, config, loaded);
+      knownAdSet = new Set((config.knownAdDomains || []).map(d => String(d).toLowerCase()));
+      configLoaded = true;
+      return config;
+    });
   }
 
   async function refreshSettings() {
@@ -495,20 +512,20 @@
       console.warn('[Simple Ad Blocker] Could not read settings:', err);
     }
     publishConfig();
+    if (guardActive() && !configLoaded) ensureConfig();
   }
 
   async function init() {
-    config = Object.assign({}, config, await loadConfig());
     await refreshSettings();
 
-    // Re-scan anything the parser inserted while config/settings were loading.
+    // Re-scan anything the parser inserted while settings were loading.
     scanForMeta(document);
 
     chrome.storage.onChanged.addListener((changes, area) => {
-      if (area === 'local' && changes.settings) {
-        settings = Object.assign({}, settings, changes.settings.newValue || {});
-        publishConfig();
-      }
+      if (area !== 'local' || !changes.settings) return;
+      settings = Object.assign({}, settings, changes.settings.newValue || {});
+      publishConfig();
+      if (guardActive() && !configLoaded) ensureConfig();
     });
   }
 
@@ -516,6 +533,7 @@
   // <meta http-equiv="refresh"> tags are caught before the async init finishes.
   scanForMeta(document);
   metaObserver.observe(document, { childList: true, subtree: true });
+  scheduleMetaObserverStop();
 
   init();
 })();
