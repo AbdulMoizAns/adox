@@ -36,9 +36,9 @@
       'analytics.google.com', 'bat.bing.com', 'bidswitch.net', 'casalemedia.com',
       'chartbeat.net', 'clickserve.dartsearch.net', 'criteo.com', 'doubleclick.net',
       'doubleverify.com', 'google-analytics.com', 'googleads.g.doubleclick.net',
-      'googleadservices.com', 'googletagmanager.com', 'googletagservices.com',
-      'hotjar.com', 'indexww.com', 'moatads.com', 'openx.net', 'outbrain.com',
-      'pagead2.googlesyndication.com', 'pixel.facebook.com', 'pubmatic.com',
+      'googleadservices.com', 'googlesyndication.com', 'googletagmanager.com',
+      'googletagservices.com', 'hotjar.com', 'indexww.com', 'moatads.com',
+      'openx.net', 'outbrain.com', 'pixel.facebook.com', 'pubmatic.com',
       'quantserve.com', 'rubiconproject.com', 'scorecardresearch.com',
       'sharethrough.com', 'stats.g.doubleclick.net', 'taboola.com', 'tremorad.com',
       'yieldmo.com', 'zemanta.com'
@@ -51,13 +51,22 @@
     overlayAdMarkers: [],
     pushPromptMarkers: []
   }, SYNC_DEFAULTS);
-  let settings = {
+  const DEFAULT_SETTINGS = Object.freeze({
     enabled: true,
     navigationGuardEnabled: true,
     overlayGuardEnabled: true,
     notificationGuardEnabled: true,
     whitelist: []
-  };
+  });
+  let settings = Object.assign({}, DEFAULT_SETTINGS);
+  // Until storage answers we do not know whether this site is whitelisted or
+  // the blocker is off. Meta tags seen before then are queued (not acted on) so
+  // a whitelisted page is never stopped during startup.
+  let settingsLoaded = false;
+  const pendingMeta = [];
+  const processedMeta = new WeakSet();
+  let preemptedMetaTarget = '';
+  let preSettingsMetaTimers = [];
 
   const queue = [];
   let modalOpen = false;
@@ -117,7 +126,7 @@
   }
 
   function guardActive() {
-    return Boolean(settings.enabled && settings.navigationGuardEnabled &&
+    return Boolean(settingsLoaded && settings.enabled && settings.navigationGuardEnabled &&
       !isWhitelisted(location.hostname, settings.whitelist));
   }
 
@@ -269,17 +278,36 @@
   }
 
   function handleMainEvent(data) {
-    if (data.reason === 'automatic' || data.reason === 'third-party' || data.reason === 'automatic-redirect') {
+    if (typeof data.id !== 'number' || !Number.isFinite(data.id)) return;
+    if (data.event === 'deeplink') {
+      enqueueWarning({
+        badge: 'Deep link',
+        warning: true,
+        title: 'Deep link / custom scheme',
+        message: 'This page wants to open an external app or custom protocol.',
+        url: data.url || '',
+        onAllow: () => resolveIntervention(data.id, true),
+        onBlock: () => resolveIntervention(data.id, false)
+      });
+      return;
+    }
+    if (data.reason === 'automatic' || data.reason === 'third-party' ||
+        data.reason === 'automatic-redirect' || data.reason === 'prompt') {
       const titles = {
         popup: 'Automatic popup blocked',
         redirect: 'Automatic redirect blocked',
-        notification: 'Notification prompt'
+        notification: data.reason === 'prompt' ? 'Notification permission requested' : 'Notification prompt'
       };
       const messages = {
         popup: 'This site tried to open a popup or popunder.',
         redirect: 'This page tried to redirect you to a third-party site automatically.',
-        notification: 'This site is requesting permission to send push notifications.'
+        notification: data.reason === 'prompt'
+          ? 'This site wants to send you browser notifications. Allow only if you trust it.'
+          : 'This site is requesting permission to send push notifications.'
       };
+      if (data.reason === 'third-party' && data.event === 'popup') {
+        titles.popup = 'Popup blocked';
+      }
       const url = data.url || '(no URL)';
       enqueueWarning({
         badge: data.event === 'notification' ? 'Notifications' : 'Navigation guard',
@@ -287,16 +315,6 @@
         title: titles[data.event] || 'External action blocked',
         message: messages[data.event] || 'An external navigation was intercepted.',
         url: url,
-        onAllow: () => resolveIntervention(data.id, true),
-        onBlock: () => resolveIntervention(data.id, false)
-      });
-    } else if (data.event === 'deeplink') {
-      enqueueWarning({
-        badge: 'Deep link',
-        warning: true,
-        title: 'Deep link / custom scheme',
-        message: 'This page wants to open an external app or custom protocol.',
-        url: data.url || '',
         onAllow: () => resolveIntervention(data.id, true),
         onBlock: () => resolveIntervention(data.id, false)
       });
@@ -388,7 +406,12 @@
   // delays we stop right before the refresh would fire so the page can finish loading.
   function cancelPendingRefresh(delaySec) {
     const delayMs = Math.max(0, (Number(delaySec) || 0) * 1000);
-    const stop = () => { try { window.stop(); } catch (_) {} };
+    // Re-check at fire time: if the user whitelisted/disabled protection while a
+    // delayed cancel was pending, the page must be allowed to continue.
+    const stop = () => {
+      if (!guardActive()) return;
+      try { window.stop(); } catch (_) {}
+    };
     if (document.readyState === 'complete' || delayMs <= 400) {
       stop();
       return;
@@ -397,19 +420,68 @@
   }
 
   // --- Meta refresh detection ----------------------------------------------
-  function inspectMeta(el) {
-    if (!el || el.nodeType !== 1 || el.tagName !== 'META') return;
+  function parseMetaRefresh(el) {
     const httpEquiv = el.getAttribute('http-equiv') || '';
-    if (!/^refresh$/i.test(httpEquiv.trim())) return;
+    if (!/^refresh$/i.test(httpEquiv.trim())) return null;
     const content = el.getAttribute('content') || '';
     const match = /^\s*(\d*(?:\.\d+)?)\s*(?:;\s*url\s*=\s*(.+))?$/i.exec(content);
-    if (!match || !match[2]) return;
-
+    if (!match || !match[2]) return null;
     const delay = parseFloat(match[1] || '0');
     const rawTarget = match[2].trim().replace(/^["']|["']$/g, '');
     const url = parseUrl(rawTarget);
-    if (!url || isSafeScheme(url)) return;
-    if (/^https?:$/i.test(url.protocol) && isSameSite(url.hostname, location.hostname)) return;
+    if (!url) return null;
+    return { delay: delay, rawTarget: rawTarget, url: url };
+  }
+
+  function isExemptMetaTarget(url) {
+    if (!url || isSafeScheme(url)) return true;
+    if (/^https?:$/i.test(url.protocol) && isSameSite(url.hostname, location.hostname)) return true;
+    return false;
+  }
+
+  function clearPreSettingsMetaTimers() {
+    preSettingsMetaTimers.forEach(clearTimeout);
+    preSettingsMetaTimers = [];
+  }
+
+  // Before stored settings arrive we do not know whether this site is
+  // whitelisted, but a fast meta refresh could already navigate away. Stop it
+  // just in time (optimistically); if settings then say the site is exempt, the
+  // intended navigation is re-issued from the target URL we saved here.
+  function armPreSettingsMetaPreempt(delaySec, href) {
+    const delayMs = Math.max(0, (Number(delaySec) || 0) * 1000);
+    const fire = () => {
+      if (settingsLoaded || preemptedMetaTarget) return;
+      preemptedMetaTarget = href;
+      try { window.stop(); } catch (_) {}
+    };
+    if (delayMs <= 400 || document.readyState === 'complete') fire();
+    else preSettingsMetaTimers.push(setTimeout(fire, delayMs - 350));
+  }
+
+  function inspectMeta(el) {
+    if (!el || el.nodeType !== 1 || el.tagName !== 'META') return;
+    if (processedMeta.has(el)) return;
+    const info = parseMetaRefresh(el);
+    if (!info) return;
+
+    if (!settingsLoaded) {
+      // Queue (bounded) until settings load; parser-inserted metas are also
+      // discovered by the post-load document scan, but queued nodes cover ones
+      // that get moved or removed before then.
+      if (!pendingMeta.includes(el) && pendingMeta.length < 60) pendingMeta.push(el);
+      if (!isExemptMetaTarget(info.url)) {
+        armPreSettingsMetaPreempt(info.delay, info.url.href);
+      }
+      return;
+    }
+
+    processedMeta.add(el);
+    if (!guardActive()) return;
+    if (isExemptMetaTarget(info.url)) return;
+    const delay = info.delay;
+    const rawTarget = info.rawTarget;
+    const url = info.url;
 
     if (isKnownAd(url)) {
       el.remove();
@@ -449,15 +521,34 @@
   }
 
   function scanForMeta(root) {
-    if (!guardActive() || !root) return;
+    if (!root) return;
     if (root.nodeType === 1 && root.tagName === 'META') inspectMeta(root);
     if (root.querySelectorAll) {
       root.querySelectorAll('meta[http-equiv]').forEach(inspectMeta);
     }
   }
 
+  function processPendingMeta() {
+    if (!settingsLoaded) return;
+    clearPreSettingsMetaTimers();
+    const queued = pendingMeta.splice(0);
+    if (!guardActive()) {
+      // The page is whitelisted/disabled: replay a refresh that was halted
+      // optimistically before settings could be read.
+      if (preemptedMetaTarget) {
+        const target = preemptedMetaTarget;
+        preemptedMetaTarget = '';
+        try { window.location.assign(target); } catch (_) {}
+      }
+      return;
+    }
+    preemptedMetaTarget = '';
+    queued.forEach(inspectMeta);
+    scanForMeta(document);
+  }
+
   const metaObserver = new MutationObserver(mutations => {
-    if (metaObserverStopped || !guardActive()) return;
+    if (metaObserverStopped) return;
     for (const m of mutations) {
       for (const node of m.addedNodes) scanForMeta(node);
     }
@@ -507,30 +598,31 @@
   async function refreshSettings() {
     try {
       const stored = await chrome.storage.local.get('settings');
-      if (stored.settings) settings = Object.assign({}, settings, stored.settings);
+      settings = Object.assign({}, DEFAULT_SETTINGS, stored.settings || {});
     } catch (err) {
       console.warn('[Simple Ad Blocker] Could not read settings:', err);
+      settings = Object.assign({}, DEFAULT_SETTINGS);
     }
+    settingsLoaded = true;
     publishConfig();
+    processPendingMeta();
     if (guardActive() && !configLoaded) ensureConfig();
   }
 
-  async function init() {
-    await refreshSettings();
-
-    // Re-scan anything the parser inserted while settings were loading.
-    scanForMeta(document);
-
+  function init() {
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== 'local' || !changes.settings) return;
-      settings = Object.assign({}, settings, changes.settings.newValue || {});
+      // Reset to defaults when storage is cleared (newValue is undefined).
+      settings = Object.assign({}, DEFAULT_SETTINGS, changes.settings.newValue || {});
       publishConfig();
       if (guardActive() && !configLoaded) ensureConfig();
     });
+    refreshSettings();
   }
 
   // Register the observer synchronously at document_start so parser-inserted
-  // <meta http-equiv="refresh"> tags are caught before the async init finishes.
+  // <meta http-equiv="refresh"> tags are captured (and queued until settings
+  // load) before the async init finishes.
   scanForMeta(document);
   metaObserver.observe(document, { childList: true, subtree: true });
   scheduleMetaObserverStop();

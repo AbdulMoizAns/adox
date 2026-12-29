@@ -28,7 +28,9 @@
   ]);
 
   let channel = null;
+  let handshakeDone = false;
   let outbox = [];
+  const configWaiters = [];
 
   // Synchronous defaults so protection is active from document_start, before the
   // isolated world finishes its async config/settings load. MUST stay in sync
@@ -45,9 +47,9 @@
       'analytics.google.com', 'bat.bing.com', 'bidswitch.net', 'casalemedia.com',
       'chartbeat.net', 'clickserve.dartsearch.net', 'criteo.com', 'doubleclick.net',
       'doubleverify.com', 'google-analytics.com', 'googleads.g.doubleclick.net',
-      'googleadservices.com', 'googletagmanager.com', 'googletagservices.com',
-      'hotjar.com', 'indexww.com', 'moatads.com', 'openx.net', 'outbrain.com',
-      'pagead2.googlesyndication.com', 'pixel.facebook.com', 'pubmatic.com',
+      'googleadservices.com', 'googlesyndication.com', 'googletagmanager.com',
+      'googletagservices.com', 'hotjar.com', 'indexww.com', 'moatads.com',
+      'openx.net', 'outbrain.com', 'pixel.facebook.com', 'pubmatic.com',
       'quantserve.com', 'rubiconproject.com', 'scorecardresearch.com',
       'sharethrough.com', 'stats.g.doubleclick.net', 'taboola.com', 'tremorad.com',
       'yieldmo.com', 'zemanta.com'
@@ -69,9 +71,9 @@
 
   // Before the channel handshake completes, events are queued so early inline
   // scripts still produce a visible warning once the isolated world is ready.
-  function post(type, payload) {
+  function post(type, payload, section) {
     if (!channel) {
-      if (outbox.length < 25) outbox.push({ type: type, payload: payload || {} });
+      if (outbox.length < 25) outbox.push({ type: type, payload: payload || {}, section: section || null });
       return;
     }
     window.postMessage(Object.assign({ channel: channel, type: type }, payload || {}), '*');
@@ -85,9 +87,19 @@
     });
   }
 
-  function register(allow, deny) {
+  // Defer decisions that depend on real settings until the first SAB_CONFIG
+  // arrives. This avoids denying/blocking actions on whitelisted sites before
+  // the isolated world has read chrome.storage.
+  function onConfigReady(fn) {
+    if (handshakeDone) return Promise.resolve().then(fn);
+    return new Promise((resolve, reject) => {
+      configWaiters.push({ fn: fn, resolve: resolve, reject: reject });
+    });
+  }
+
+  function register(allow, deny, section) {
     const id = nextId++;
-    pending.set(id, { allow: allow, deny: deny || (() => {}) });
+    pending.set(id, { allow: allow, deny: deny || (() => {}), section: section || null });
     setTimeout(() => {
       if (pending.has(id)) {
         const entry = pending.get(id);
@@ -153,13 +165,14 @@
     return Boolean(config.enabled && config[key] && !isWhitelisted(location.hostname, config.whitelist));
   }
 
-  function showToast(message) {
-    post('SAB_TOAST', { message: message });
+  function showToast(message, section) {
+    post('SAB_TOAST', { message: message }, section);
   }
 
   function requestIntervention(event, reason, url, allow, deny) {
-    const id = register(allow, deny);
-    post('SAB_EVENT', { event: event, reason: reason, url: url, id: id });
+    const section = event === 'notification' ? 'notification' : 'navigation';
+    const id = register(allow, deny, section);
+    post('SAB_EVENT', { event: event, reason: reason, url: url, id: id }, section);
   }
 
   // --- window.open ---------------------------------------------------------
@@ -175,7 +188,7 @@
     }
 
     if (isKnownAd(parsed)) {
-      showToast('Blocked ad popup: ' + parsed.hostname);
+      showToast('Blocked ad popup: ' + parsed.hostname, 'navigation');
       return null;
     }
 
@@ -211,26 +224,29 @@
       Object.defineProperty(Notification, 'requestPermission', {
         value: function () {
           const args = Array.prototype.slice.call(arguments);
-          if (!guardActive('notification')) {
-            return originalRequestPermission.apply(Notification, args);
-          }
-          if (!hasGesture()) {
-            showToast('Blocked automatic notification permission prompt.');
-            return Promise.resolve('denied');
-          }
-          return new Promise(resolve => {
-            requestIntervention(
-              'notification', 'prompt', location.origin,
-              () => {
-                try {
-                  Promise.resolve(originalRequestPermission.apply(Notification, args))
-                    .then(resolve, () => resolve('denied'));
-                } catch (_) {
-                  resolve('denied');
-                }
-              },
-              () => resolve('denied')
-            );
+          const gestured = hasGesture();
+          return onConfigReady(() => {
+            if (!guardActive('notification')) {
+              return originalRequestPermission.apply(Notification, args);
+            }
+            if (!gestured) {
+              showToast('Blocked automatic notification permission prompt.', 'notification');
+              return 'denied';
+            }
+            return new Promise(resolve => {
+              requestIntervention(
+                'notification', 'prompt', location.origin,
+                () => {
+                  try {
+                    Promise.resolve(originalRequestPermission.apply(Notification, args))
+                      .then(resolve, () => resolve('denied'));
+                  } catch (_) {
+                    resolve('denied');
+                  }
+                },
+                () => resolve('denied')
+              );
+            });
           });
         },
         writable: false,
@@ -245,11 +261,15 @@
     try {
       Object.defineProperty(ServiceWorkerRegistration.prototype, 'showNotification', {
         value: function (title, options) {
-          if (guardActive('notification') && !hasGesture()) {
-            showToast('Suppressed unsolicited site notification: ' + String(title || '').slice(0, 60));
-            return Promise.resolve();
-          }
-          return originalShowNotification.call(this, title, options);
+          const registration = this;
+          const gestured = hasGesture();
+          return onConfigReady(() => {
+            if (guardActive('notification') && !gestured) {
+              showToast('Suppressed unsolicited site notification: ' + String(title || '').slice(0, 60), 'notification');
+              return undefined;
+            }
+            return originalShowNotification.call(registration, title, options);
+          });
         },
         writable: true,
         configurable: true
@@ -265,12 +285,13 @@
     if (data.type === 'SAB_CONFIG') {
       const domChannel = getChannel();
       if (!domChannel || data.channel !== domChannel) return;
-      const firstConfig = !channel;
+      const firstConfig = !handshakeDone;
       channel = domChannel;
       config = Object.assign({}, config, data.config || {});
       refreshKnownAds();
 
       if (firstConfig) {
+        handshakeDone = true;
         const exempt = !config.enabled || isWhitelisted(location.hostname, config.whitelist);
         if (exempt) {
           // This site is actually whitelisted / disabled: release anything that was
@@ -282,8 +303,33 @@
             try { entry.allow(); } catch (_) {}
           });
         } else {
+          // Release only intercepts whose own guard section is disabled.
+          pending.forEach((entry, id) => {
+            if (!guardActive(entry.section)) {
+              pending.delete(id);
+              try { entry.allow(); } catch (_) {}
+            }
+          });
+          outbox = outbox.filter(item => !item.section || guardActive(item.section));
           flushOutbox();
         }
+        const waiters = configWaiters.splice(0);
+        waiters.forEach(waiter => {
+          try {
+            Promise.resolve(waiter.fn()).then(waiter.resolve, waiter.reject);
+          } catch (err) {
+            waiter.reject(err);
+          }
+        });
+      } else {
+        // Live config update (e.g. toggle/whitelist change): release pending
+        // interventions belonging to a guard section that was just disabled.
+        pending.forEach((entry, id) => {
+          if (entry.section && !guardActive(entry.section)) {
+            pending.delete(id);
+            try { entry.allow(); } catch (_) {}
+          }
+        });
       }
       return;
     }

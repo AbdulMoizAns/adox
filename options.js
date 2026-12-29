@@ -61,6 +61,16 @@
     });
   }
 
+  // Never leave an unhandled rejection from a UI action; convert transport
+  // failures (worker asleep/unreachable, context invalidated) into normal errors.
+  async function sendSafe(message) {
+    try {
+      return await sendMessage(message);
+    } catch (err) {
+      return { ok: false, error: err.message || String(err) };
+    }
+  }
+
   function showError(el, text) { el.textContent = text || ''; }
   function showGlobalError(text) { els.globalStatus.textContent = text || ''; }
 
@@ -107,7 +117,7 @@
 
   async function loadState() {
     try {
-      const state = await sendMessage({ type: 'GET_STATE' });
+      const state = await sendSafe({ type: 'GET_STATE' });
       if (!state || !state.ok) throw new Error(state && state.error ? state.error : 'Could not load settings.');
       render(state);
       showGlobalError('');
@@ -130,14 +140,23 @@
     return true;
   }
 
+  async function applyToggle(result) {
+    const ok = await applyState(result, '', null);
+    if (ok) return;
+    // Keep the error visible while reloading the real state to revert the checkbox.
+    const message = els.globalStatus.textContent;
+    await loadState();
+    showGlobalError(message);
+  }
+
   els.enabledToggle.addEventListener('change', async () => {
-    const result = await sendMessage({ type: 'SET_ENABLED', value: els.enabledToggle.checked });
-    await applyState(result, '', null);
+    const result = await sendSafe({ type: 'SET_ENABLED', value: els.enabledToggle.checked });
+    await applyToggle(result);
   });
 
   els.cosmeticToggle.addEventListener('change', async () => {
-    const result = await sendMessage({ type: 'SET_COSMETIC', value: els.cosmeticToggle.checked });
-    await applyState(result, '', null);
+    const result = await sendSafe({ type: 'SET_COSMETIC', value: els.cosmeticToggle.checked });
+    await applyToggle(result);
   });
 
   for (const [el, key] of [
@@ -146,8 +165,8 @@
     [els.notificationToggle, 'notificationGuardEnabled']
   ]) {
     el.addEventListener('change', async () => {
-      const result = await sendMessage({ type: 'SET_SETTING', key, value: el.checked });
-      await applyState(result, '', null);
+      const result = await sendSafe({ type: 'SET_SETTING', key, value: el.checked });
+      await applyToggle(result);
     });
   }
 
@@ -160,7 +179,15 @@
       return;
     }
 
-    const domains = new Set(currentState ? currentState.settings.whitelist : []);
+    // Never build the new whitelist from an empty fallback: that would erase
+    // existing entries if the initial state load failed.
+    if (!currentState) await loadState();
+    if (!currentState) {
+      showError(els.whitelistError, 'Settings are not loaded yet. Reload the page and try again.');
+      return;
+    }
+
+    const domains = new Set(currentState.settings.whitelist);
     try {
       const S = await loadShared();
       rawEntries.forEach(entry => domains.add(S.parseHostname(entry)));
@@ -169,7 +196,7 @@
       return;
     }
 
-    const result = await sendMessage({ type: 'SET_WHITELIST', value: Array.from(domains) });
+    const result = await sendSafe({ type: 'SET_WHITELIST', value: Array.from(domains) });
     if (await applyState(result, '', els.whitelistError)) {
       els.domainInput.value = '';
     }
@@ -177,8 +204,12 @@
 
   async function removeDomain(domain) {
     showError(els.whitelistError, '');
-    const next = (currentState ? currentState.settings.whitelist : []).filter(d => d !== domain);
-    const result = await sendMessage({ type: 'SET_WHITELIST', value: next });
+    if (!currentState) {
+      showError(els.whitelistError, 'Settings are not loaded yet. Reload the page and try again.');
+      return;
+    }
+    const next = currentState.settings.whitelist.filter(d => d !== domain);
+    const result = await sendSafe({ type: 'SET_WHITELIST', value: next });
     await applyState(result, '', els.whitelistError);
   }
 
@@ -202,7 +233,7 @@
       return;
     }
 
-    const result = await sendMessage({ type: 'SET_CUSTOM_RULES', value: parsed.rules.map(r => r.raw) });
+    const result = await sendSafe({ type: 'SET_CUSTOM_RULES', value: parsed.rules.map(r => r.raw) });
     if (await applyState(result, '', els.customRulesError)) {
       showError(els.customRulesStatus, 'Saved ' + parsed.rules.length + ' custom rule(s).');
     }
@@ -211,7 +242,10 @@
   els.exportBtn.addEventListener('click', () => {
     showError(els.dataError, '');
     showError(els.dataStatus, '');
-    if (!currentState) return;
+    if (!currentState) {
+      showError(els.dataError, 'Settings are not loaded yet. Reload the page and try again.');
+      return;
+    }
 
     const payload = {
       format: 'simple-ad-blocker',
@@ -246,10 +280,8 @@
       }
       // Accept both the exported wrapper ({ settings: {...} }) and a plain settings object.
       const candidate = parsed && typeof parsed === 'object' && parsed.settings ? parsed.settings : parsed;
-      const result = await sendMessage({ type: 'IMPORT_SETTINGS', value: candidate });
-      if (await applyState(result, 'Settings imported successfully.', els.dataError)) {
-        showError(els.dataStatus, 'Settings imported successfully.');
-      }
+      const result = await sendSafe({ type: 'IMPORT_SETTINGS', value: candidate });
+      await applyState(result, 'Settings imported successfully.', els.dataError);
     } catch (err) {
       showError(els.dataError, 'Import failed: ' + err.message);
     } finally {
@@ -261,7 +293,7 @@
     if (!window.confirm('Reset all settings, whitelist, and custom rules to defaults?')) return;
     showError(els.dataError, '');
     showError(els.dataStatus, '');
-    const result = await sendMessage({ type: 'RESET_SETTINGS' });
+    const result = await sendSafe({ type: 'RESET_SETTINGS' });
     if (await applyState(result, '', els.dataError)) {
       showError(els.dataStatus, 'Settings reset to defaults.');
     }

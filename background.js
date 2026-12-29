@@ -88,10 +88,34 @@ async function applyRules() {
 }
 
 function syncRules() {
-  syncChain = syncChain.then(applyRules).catch(err => {
-    console.error('[Simple Ad Blocker] Failed to sync DNR rules:', err);
-  });
-  return syncChain;
+  // Keep the serialization chain alive even when a sync fails, but return the
+  // real promise so callers can roll back or report the failure.
+  const run = syncChain.then(applyRules);
+  syncChain = run.catch(() => {});
+  return run;
+}
+
+function logSyncError(err) {
+  console.error('[Simple Ad Blocker] Failed to sync DNR rules:', err);
+}
+
+// Persist settings and apply their DNR rules atomically from the user's point of
+// view: if applying rules fails, restore the previous settings and ruleset.
+async function commitSettings(nextSettings) {
+  const previous = Object.assign({}, await getSettings());
+  await writeSettings(nextSettings);
+  try {
+    await syncRules();
+    return null;
+  } catch (err) {
+    await writeSettings(previous);
+    try {
+      await syncRules();
+    } catch (rollbackErr) {
+      console.error('[Simple Ad Blocker] Failed to restore rules after sync error:', rollbackErr);
+    }
+    return err;
+  }
 }
 
 async function getStatePayload() {
@@ -116,7 +140,17 @@ async function getStatePayload() {
  * onRuleMatchedDebug feed exists without extra feedback permissions, so this is
  * a lower-bound estimate rather than an exact total.
  */
-async function collectMatches(tabId) {
+let statsChain = Promise.resolve();
+
+function collectMatches(tabId) {
+  // Serialize stats updates so two popups/tabs collecting at once cannot
+  // overwrite each other's counters with stale cache snapshots.
+  const run = statsChain.then(() => collectMatchesInner(tabId));
+  statsChain = run.catch(() => {});
+  return run;
+}
+
+async function collectMatchesInner(tabId) {
   const stats = await getStats();
   const filter = { tabId };
   if (stats.lastMatchedTimestamp > 0) {
@@ -156,7 +190,10 @@ async function collectMatches(tabId) {
     lastMatchedTimestamp: maxTimestamp,
     recentKeys
   };
-  await writeStats(updatedStats);
+  // Avoid a storage write on every popup open when nothing new matched.
+  if (newlyBlocked > 0 || maxTimestamp !== (stats.lastMatchedTimestamp || 0)) {
+    await writeStats(updatedStats);
+  }
 
   try {
     chrome.action.setBadgeBackgroundColor({ color: '#3b82f6' });
@@ -189,8 +226,8 @@ async function handleMessage(message) {
       case 'SET_ENABLED': {
         const settings = Object.assign({}, await getSettings());
         settings.enabled = Boolean(message.value);
-        await writeSettings(settings);
-        await syncRules();
+        const err = await commitSettings(settings);
+        if (err) return { ok: false, error: 'Could not apply blocking rules: ' + (err.message || err) };
         return await getStatePayload();
       }
 
@@ -230,8 +267,8 @@ async function handleMessage(message) {
           throw new Error('Too many rules: ' + needed + ' exceeds the Chrome limit of ' + S.getDynamicRuleLimit() + '.');
         }
         settings.whitelist = domains;
-        await writeSettings(settings);
-        await syncRules();
+        const err = await commitSettings(settings);
+        if (err) return { ok: false, error: 'Could not apply blocking rules: ' + (err.message || err) };
         return await getStatePayload();
       }
 
@@ -249,22 +286,22 @@ async function handleMessage(message) {
           };
         }
         settings.customRules = parsed.rules.map(r => r.raw);
-        await writeSettings(settings);
-        await syncRules();
+        const err = await commitSettings(settings);
+        if (err) return { ok: false, error: 'Could not apply blocking rules: ' + (err.message || err) };
         return await getStatePayload();
       }
 
       case 'IMPORT_SETTINGS': {
         const normalized = S.normalizeSettings(message.value);
-        await writeSettings(normalized);
-        await syncRules();
+        const err = await commitSettings(normalized);
+        if (err) return { ok: false, error: 'Could not apply blocking rules: ' + (err.message || err) };
         return await getStatePayload();
       }
 
       case 'RESET_SETTINGS': {
         const settings = Object.assign({}, S.DEFAULT_SETTINGS);
-        await writeSettings(settings);
-        await syncRules();
+        const err = await commitSettings(settings);
+        if (err) return { ok: false, error: 'Could not apply blocking rules: ' + (err.message || err) };
         return await getStatePayload();
       }
 
@@ -289,12 +326,12 @@ chrome.runtime.onInstalled.addListener(async details => {
   if (details.reason === 'install') {
     await writeStats(Object.assign({}, S.DEFAULT_STATS));
   }
-  await syncRules();
+  syncRules().catch(logSyncError);
 });
 
 chrome.runtime.onStartup.addListener(() => {
   // Enabled static rulesets are not persisted across extension updates; reconcile on startup.
-  syncRules();
+  syncRules().catch(logSyncError);
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
@@ -307,7 +344,9 @@ chrome.storage.onChanged.addListener((changes, area) => {
     if (pendingStorageSync) clearTimeout(pendingStorageSync);
     pendingStorageSync = setTimeout(() => {
       pendingStorageSync = null;
-      if (settingsCache && rulesKeyOf(settingsCache) !== syncedRulesKey) syncRules();
+      if (settingsCache && rulesKeyOf(settingsCache) !== syncedRulesKey) {
+        syncRules().catch(logSyncError);
+      }
     }, 60);
   }
 

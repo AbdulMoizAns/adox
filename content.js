@@ -38,7 +38,7 @@
   let configPromise = null;
   const selectorPromises = {};
   const pendingScan = new Set();
-  const hiddenNodes = new Set();
+  const hiddenNodes = new Map(); // element -> previous inline display { value, priority }
   let scanTimer = null;
   let overlayObserver = null;
   let candidateSelector = EMBED_SELECTOR;
@@ -92,13 +92,23 @@
   }
 
   function restoreHiddenNodes() {
-    hiddenNodes.forEach(el => {
+    hiddenNodes.forEach((original, el) => {
       if (el.style) {
-        el.style.removeProperty('display');
+        if (original && original.value) {
+          el.style.setProperty('display', original.value, original.priority || '');
+        } else {
+          el.style.removeProperty('display');
+        }
         delete el.dataset.sabOverlayHidden;
       }
     });
     hiddenNodes.clear();
+  }
+
+  function pruneHiddenNodes() {
+    for (const el of hiddenNodes.keys()) {
+      if (!el.isConnected) hiddenNodes.delete(el);
+    }
   }
 
   // Build one compiled selector from the configured markers/embeds. Added nodes are
@@ -189,30 +199,49 @@
     pendingScan.add(el);
   }
 
+  function enqueueMatchedNode(candidate) {
+    enqueueCandidate(candidate);
+    if (candidate.matches(EMBED_SELECTOR)) {
+      const wrapper = candidate.closest('div, section, aside');
+      if (wrapper) enqueueCandidate(wrapper);
+    }
+  }
+
   function queueAddedNode(node) {
     if (!node || node.nodeType !== 1) return;
-    if (hiddenNodes.size >= MAX_HIDDEN_OVERLAYS) return;
+    if (hiddenNodes.size >= MAX_HIDDEN_OVERLAYS) {
+      pruneHiddenNodes();
+      if (hiddenNodes.size >= MAX_HIDDEN_OVERLAYS) return;
+    }
 
     if (node.matches && node.matches(candidateSelector)) {
-      enqueueCandidate(node);
-      if (node.matches(EMBED_SELECTOR)) {
-        const wrapper = node.closest('div, section, aside');
-        if (wrapper) enqueueCandidate(wrapper);
-      }
+      enqueueMatchedNode(node);
     }
     // Leaf nodes (the common case for DOM churn) cannot contain descendant candidates.
     if (node.firstElementChild && node.querySelectorAll) {
       const found = node.querySelectorAll(candidateSelector);
       const limit = Math.min(found.length, 20);
       for (let i = 0; i < limit; i++) {
-        const candidate = found[i];
-        enqueueCandidate(candidate);
-        if (candidate.matches(EMBED_SELECTOR)) {
-          const wrapper = candidate.closest('div, section, aside');
-          if (wrapper) enqueueCandidate(wrapper);
-        }
+        enqueueMatchedNode(found[i]);
       }
     }
+  }
+
+  // One bounded scan for overlays already parsed before document_idle (or
+  // before the overlay guard was re-enabled). New nodes are handled by the observer.
+  function scanExistingOverlays() {
+    const root = document.documentElement || document;
+    if (!root || !root.querySelectorAll) return;
+    let found;
+    try { found = root.querySelectorAll(candidateSelector); } catch (_) { return; }
+    const limit = Math.min(found.length, MAX_PENDING_CANDIDATES);
+    for (let i = 0; i < limit; i++) {
+      const el = found[i];
+      if (hiddenNodes.size >= MAX_HIDDEN_OVERLAYS) break;
+      if (el.dataset && el.dataset.sabOverlayHidden) continue;
+      enqueueMatchedNode(el);
+    }
+    if (pendingScan.size) scheduleScan();
   }
 
   function scheduleScan() {
@@ -223,19 +252,23 @@
   function processPending() {
     scanTimer = null;
     if (!pendingScan.size) return;
+    if (hiddenNodes.size >= MAX_HIDDEN_OVERLAYS) pruneHiddenNodes();
 
     let processed = 0;
     for (const el of Array.from(pendingScan)) {
       pendingScan.delete(el);
       if (!el.isConnected || hiddenNodes.size >= MAX_HIDDEN_OVERLAYS) continue;
       if (isLikelyAdOverlay(el)) {
+        const originalDisplay = el.style.getPropertyValue('display');
+        const originalPriority = el.style.getPropertyPriority('display');
         el.style.setProperty('display', 'none', 'important');
         el.dataset.sabOverlayHidden = '1';
-        hiddenNodes.add(el);
+        hiddenNodes.set(el, { value: originalDisplay, priority: originalPriority });
       }
       if (++processed >= 60) break;
     }
 
+    if (hiddenNodes.size >= MAX_HIDDEN_OVERLAYS) pruneHiddenNodes();
     if (hiddenNodes.size >= MAX_HIDDEN_OVERLAYS) {
       // Cap reached: no more overlays will be touched, so stop observing.
       disconnectOverlayObserver();
@@ -258,6 +291,7 @@
       childList: true,
       subtree: true
     });
+    scanExistingOverlays();
   }
 
   async function ensureConfig() {

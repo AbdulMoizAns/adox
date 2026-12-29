@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Syntax-check scripts
+        run: |
+          for f in background.js content.js main-guard.js navigation-guard.js popup.js options.js lib/shared.js tests/e2e.js; do
+            node --check "$f"
+          done
+      - name: Static validation
+        run: |
+          node tests/validate_all.js
+          node tests/validate_sync.js
+          node tests/validate_perf.js
+
+# The real-browser E2E suite (tests/e2e.js) needs a Chromium browser with the
+# extension loaded and internet access to https://example.org; run it locally
+# as described in tests/README.md.

@@ -72,7 +72,7 @@
         "overlay-selectors.json",
         "protection-config.json"
       ],
-      "matches": ["<all_urls>"]
+      "matches": ["http://*/*", "https://*/*"]
     }
   ]
 }

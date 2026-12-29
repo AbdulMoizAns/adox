@@ -10,7 +10,7 @@ A lightweight, privacy-friendly Chrome ad and tracker blocker built with `declar
 adox/
 ├── manifest.json              # MV3 manifest (minimal permissions)
 ├── background.js              # Service worker: settings, DNR sync, best-effort stats
-├── rules.json                 # 67 packaged static DNR block rules (44 ad/tracker domains + redirects/beacons)
+├── rules.json                 # 62 packaged static DNR block rules (44 ad/tracker domain rules + 18 main-frame redirect rules)
 ├── protection-config.json     # Shared domain list + heuristic thresholds for content scripts
 ├── cosmetic-selectors.json    # Conservative CSS selectors for ad containers
 ├── overlay-selectors.json     # Conservative CSS selectors for overlays/interstitials/push prompts
@@ -21,6 +21,7 @@ adox/
 ├── options.html / options.css / options.js
 ├── lib/shared.js              # Shared validation and DNR rule-building helpers
 ├── icons/icon16.png, icon48.png, icon128.png
+├── tests/                     # Static validators + real-browser E2E harness (see tests/README.md)
 ├── LICENSE                    # MIT license
 └── README.md
 ```
@@ -43,7 +44,7 @@ Reload after editing files: click the refresh icon on the extension card, then r
 - **Symptom:** popup shows *"Could not establish connection. Receiving end does not exist."*, no blocking, no warnings. **Cause:** the extension was not reloaded after updating files, or `background.js` isn't registered. This repo's `manifest.json` declares `"background": { "service_worker": "background.js" }`; that line is required for settings seeding, messaging, whitelist/custom dynamic rules, and guard config.
   **Fix:** open `chrome://extensions` → click the reload icon on **Simple Ad Blocker** (if it still fails, Remove and Load unpacked again), then reload the test tab. Confirm the service worker shows **active** on the extension card.
 - If the popup opens but a tab keeps the old behavior, reload that tab so the updated content scripts inject.
-- The guard defaults are duplicated synchronously inside `main-guard.js` (`SYNC_CONFIG`) and `navigation-guard.js` (`SYNC_DEFAULTS`) so they work at `document_start` before the service worker responds; `validate_sync.js` / `validate_all.js` check they match `protection-config.json` and `rules.json`.
+- The guard defaults are duplicated synchronously inside `main-guard.js` (`SYNC_CONFIG`) and `navigation-guard.js` (`SYNC_DEFAULTS`) so they work at `document_start` before the service worker responds; `tests/validate_sync.js` / `tests/validate_all.js` check they match `protection-config.json` and `rules.json`.
 
 ---
 
@@ -110,7 +111,7 @@ Static rules in `rules.json` can be extended with objects containing unique `id`
 
 ## 6. MV3 limitations (important)
 
-1. **Rule limits**: Chrome guarantees at least 30,000 static rules across up to 50 enabled static rulesets, and exposes `MAX_NUMBER_OF_DYNAMIC_RULES` (30,000 on Chrome 121+, 5,000 fallback here) for safe `block`/`allow` dynamic rules. Regex rules are capped at 1,000 per ruleset and ~2 KB compiled complexity. Options shows current dynamic rule usage and rejects writes that would exceed the quota. Dynamic IDs use disjoint ranges (`1000000+` allow, `2000000+` block) vs. static (`1..67`), and `background.js` replaces the whole dynamic ruleset atomically.
+1. **Rule limits**: Chrome guarantees at least 30,000 static rules across up to 50 enabled static rulesets, and exposes `MAX_NUMBER_OF_DYNAMIC_RULES` (30,000 on Chrome 121+, 5,000 fallback here) for safe `block`/`allow` dynamic rules. Regex rules are capped at 1,000 per ruleset and ~2 KB compiled complexity. Options shows current dynamic rule usage and rejects writes that would exceed the quota. Dynamic IDs use disjoint ranges (`1000000+` allow, `2000000+` block) vs. static (`1..62`), and `background.js` replaces the whole dynamic ruleset atomically. Settings are rolled back if applying the new rule set fails.
 2. **Advanced filter syntax is unsupported**: MV3 `declarativeNetRequest` cannot run arbitrary JS-based rules (`elemhide`, `:has-text()`, `@@` exceptions, `$third-party`/`$domain` modifiers, scriptlets). This extension supports a curated domain list, DNR `urlFilter` patterns, and a small CSS selector list — a lightweight starter blocker, not a full EasyList replacement.
 3. **Static rulesets and updates**: enabled static rulesets persist across browser sessions but reset to manifest defaults on extension update; `onInstalled`/`onStartup` reconcile them with saved settings.
 4. **Service-worker lifecycle**: `background.js` can be suspended at any time; persistent state lives in `chrome.storage.local` and DNR rules are persisted by Chrome.
@@ -128,7 +129,7 @@ No extension can guarantee 100% ad/navigation blocking on the open web. Specific
 - **Native deep links & OS/browser UI**: `intent://`, `market://`, and custom protocol handlers are handed to the OS/browser; we can only warn before the handoff, not control the target app.
 - **Push notifications**: the browser's native permission bubble and clicks in the browser/OS notification center cannot be intercepted by a content script. We prevent unsolicited prompts at the API level and rely on DNR for known ad destinations opened after a notification click. If permission was already granted before installation, existing subscriptions may still deliver notifications.
 - **Modified clicks**: Ctrl/Cmd/Shift-clicks and middle-clicks are not intercepted (to preserve normal browsing).
-- **Startup timing**: `main-guard.js` overrides and the meta-refresh observer install synchronously at `document_start`, and early blocked events are queued until the config handshake finishes, so inline head scripts are still guarded. A hostile page can read the `data-sab-channel` token and forge `SAB_RESOLVE` messages to its own MAIN-world guard; MAIN-world patches are best-effort against adversarial scripts.
+- **Startup timing & message channel**: `main-guard.js` overrides and the meta-refresh observer install synchronously at `document_start`. Early popup/notification decisions are queued until the config handshake and stored settings finish loading, so whitelisted/disabled sites are respected. Because the MAIN world and isolated world share `window.postMessage` and the DOM, a hostile page can read the `data-sab-channel` token and forge `SAB_CONFIG` / `SAB_TOAST` / `SAB_EVENT` / `SAB_RESOLVE` messages (fake warnings, or suppressing its own MAIN-world guards). MAIN-world patches and this handshake are best-effort against adversarial scripts, not a security boundary. All warning UI is rendered in a closed Shadow DOM with `textContent` only, so forged text cannot become script/HTML.
 - **Same-site heuristic**: third-party detection uses a small public-suffix heuristic (~15 common multi-label TLDs), not the full PSL.
 - **Iframe UI**: content scripts are declared `all_frames: false` for performance, so link-click, popup, notification, and meta-refresh warnings are only produced for the top frame. Popups/links triggered inside child iframes are not intercepted by DOM guards; their network requests (including `sub_frame` navigations and resources) are still blocked by DNR at the network layer.
 - **Meta-refresh observer window**: the meta-refresh `MutationObserver` disconnects ~3 s after `load`. Parser-inserted and early script-inserted refresh tags are caught (the common case), but a refresh tag injected much later by a long-running page timer is not inspected; known ad destinations are still blocked by DNR `main_frame` rules.
@@ -148,13 +149,13 @@ No extension can guarantee 100% ad/navigation blocking on the open web. Specific
 
 ## 9. Performance
 
-The extension follows a **DNR-first** design: network blocking and whitelisting are evaluated declaratively by Chrome, and JavaScript content scripts exist only for things DNR cannot do (DOM overlays, click/popup/notification/meta-refresh heuristics). The rules below are enforced by a static test (`validate_perf.js`) in addition to the runtime E2E suite.
+The extension follows a **DNR-first** design: network blocking and whitelisting are evaluated declaratively by Chrome, and JavaScript content scripts exist only for things DNR cannot do (DOM overlays, click/popup/notification/meta-refresh heuristics). The rules below are enforced by a static test (`tests/validate_perf.js`) in addition to the runtime E2E suite.
 
 ### What was optimized
 
 | Area | Implementation | Tradeoff |
 |---|---|---|
-| Network filtering | 67 static DNR rules + dynamic rules with no regex; at most **2 allow rules per whitelisted domain** (`initiatorDomains` + `requestDomains` main-frame) and **1 block rule per custom rule**; domain-based rules use the fast `requestDomains` / `initiatorDomains` paths | Custom `urlFilter` patterns are less expressive than full EasyList syntax (see §6) |
+| Network filtering | 62 static DNR rules + dynamic rules with no regex; at most **2 allow rules per whitelisted domain** (`initiatorDomains` + `requestDomains` main-frame) and **1 block rule per custom rule**; domain-based rules use the fast `requestDomains` / `initiatorDomains` paths | Custom `urlFilter` patterns are less expressive than full EasyList syntax (see §6) |
 | Injection scope | All content scripts match only `http://*/*`, `https://*/*` and run **top frame only** (`all_frames: false`); no injection into iframes, `chrome://`, `file://`, `ftp://`, or extension pages | DOM guards do not warn on actions inside child iframes; DNR still blocks their network requests |
 | Timing | `content.js` runs at `document_idle`. `main-guard.js` and `navigation-guard.js` remain at `document_start` as a deliberate early-boot exception so inline head scripts and parser-inserted meta refreshes can be guarded | Guards execute earlier than `document_idle`; they are kept passive (no DOM scans, no config fetch unless active, no polling) |
 | Cosmetic filtering | Pure CSS via one small injected stylesheet; nothing is removed and no JS runs per selector | Selectors are a curated conservative list |
@@ -195,7 +196,7 @@ Benchmark setup: Microsoft Edge 159 headless (Manifest V3), local test server, f
 - Total task overhead: **441 ms → 264 ms (~40% less)**.
 - JS heap: **5.97 MB → 3.15 MB (~47% less)**.
 
-Notes: these are synthetic stress workloads, not a universal score; absolute milliseconds vary by machine, page and browser build, so treat the relative overhead reduction as the signal. Network blocking itself has no JS cost in either version — it is declarative DNR. The remaining new overhead is the intentional JS overlay heuristic plus one-time config/style setup. The benchmark/test harness is a developer tool kept outside the shipped extension folder (in the temp directory), like the E2E suite.
+Notes: these are synthetic stress workloads, not a universal score; absolute milliseconds vary by machine, page and browser build, so treat the relative overhead reduction as the signal. Network blocking itself has no JS cost in either version — it is declarative DNR. The remaining new overhead is the intentional JS overlay heuristic plus one-time config/style setup. The static validators and E2E harness live in `tests/` (not loaded at runtime); see `tests/README.md`.
 
 ### Measuring yourself in Chrome DevTools (Performance tab)
 
@@ -272,13 +273,13 @@ The extension is loaded unpacked in real Chromium (Microsoft Edge 159, Manifest 
 
 | Area | Result |
 |---|---|
-| Static validation (`validate_all.js`, `validate_sync.js`, `validate_perf.js`) | 67 DNR rules valid; manifest OK; no remote/inline/dynamic code; 44 config domains aligned; sync guard defaults match config; all performance invariants hold (http/https top-frame-only injection, childList-only debounced capped overlay observer, bounded meta observer with lazy config, no regex DNR rules, minimal dynamic rule counts, deferred UI scripts, lazy `shared.js`, background caches) |
-| Real-browser E2E suite (100 checks: popup, options, DNR blocking, cosmetics, overlays, anchor modal, popups, meta refresh, notifications, toggles, whitelist, custom rules, stats, worker reachability) | **100 passed / 0 failed** after the performance changes |
+| Static validation (`tests/validate_all.js`, `tests/validate_sync.js`, `tests/validate_perf.js`) | 62 DNR rules valid with contiguous IDs; manifest OK; WAR scoped to http/https; no remote/inline/dynamic code; 44 config domains aligned + `mainFrameAdDomains` subset; shared helper rejects degenerate filters/backslash hostnames; sync guard defaults match config; regression invariants for notification prompt, startup settings gate, existing-DOM overlay scan, DNR rollback, UI error handling; all performance invariants hold (http/https top-frame-only injection, childList-only debounced capped overlay observer, bounded meta observer with lazy config, no regex DNR rules, minimal dynamic rule counts, deferred UI scripts, lazy `shared.js`, background caches) |
+| Real-browser E2E suite (108 checks: popup, options, DNR blocking, cosmetics, overlays, anchor modal, popups, meta refresh, notifications, toggles, whitelist, custom rules, stats, worker reachability) | **108 passed / 0 failed** after the review fixes |
 | CDP performance benchmark (`Performance.getMetrics`, median of 5, headless Edge 159) | See §9: script overhead old → new on `/perf` 251 ms → 100 ms; on `/frames` 121 ms → 25 ms; JS heap 3.73 → 2.51 MB and 5.97 → 3.15 MB |
 
-Things specifically verified in-browser: background service worker active & seeding defaults, popup renders without errors, ad script/pixel blocked with `ERR_BLOCKED_BY_CLIENT`, cosmetic + overlay styles injected, external anchor warning modal with **Block / Allow this site / Allow once**, auto-popup modal + ad-popup toast, user-gesture popup flow, instant and 1–2 s meta refresh cancellation (including on a still-streaming document), slow meta refresh left untouched, known ad redirect domain blocked at `main_frame`, notification prompt/notification suppression, dynamic overlay hiding, global OFF/ON, cosmetic toggle, whitelist dynamic allow rules, custom rule block/validation, options UI (chips, textarea, toggles, export, reset), and stats `getMatchedRules` activeTab behavior.
+Things specifically verified in-browser: background service worker active & seeding defaults, popup renders without errors, ad script/pixel blocked with `ERR_BLOCKED_BY_CLIENT`, cosmetic + overlay styles injected, external anchor warning modal with **Block / Allow this site / Allow once**, auto-popup modal + ad-popup toast, user-gesture popup flow, instant and 1–2 s meta refresh cancellation (including on a still-streaming document), slow meta refresh left untouched, whitelisted startup not canceling an instant meta refresh, known ad redirect domain blocked at `main_frame`, unsolicited notification suppression + user-gesture notification warning modal, dynamic overlay hiding + existing-DOM overlay scan/restore/re-enable, global OFF/ON, cosmetic toggle, whitelist dynamic allow rules, custom rule block/validation, options UI (chips, textarea, toggles, export, reset), and stats `getMatchedRules` activeTab behavior.
 
-The E2E harness is a developer test (kept outside the shipped extension folder, in the temp directory); it is not required at runtime.
+The test harnesses (`tests/`) are developer tools not loaded at runtime; see `tests/README.md` for commands.
 
 ---
 

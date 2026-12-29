@@ -742,7 +742,7 @@
       "type": "block"
     },
     "condition": {
-      "urlFilter": "||pagead2.googlesyndication.com^",
+      "urlFilter": "||googlesyndication.com^",
       "resourceTypes": [
         "sub_frame",
         "stylesheet",
@@ -1242,91 +1242,6 @@
       "urlFilter": "||yieldmo.com^",
       "resourceTypes": [
         "main_frame"
-      ]
-    }
-  },
-  {
-    "id": 63,
-    "priority": 3,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||www.google-analytics.com/g/collect",
-      "resourceTypes": [
-        "image",
-        "xmlhttprequest",
-        "ping",
-        "script",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 64,
-    "priority": 3,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||www.google-analytics.com/collect",
-      "resourceTypes": [
-        "image",
-        "xmlhttprequest",
-        "ping",
-        "script",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 65,
-    "priority": 3,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||stats.g.doubleclick.net/",
-      "resourceTypes": [
-        "image",
-        "xmlhttprequest",
-        "ping",
-        "script",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 66,
-    "priority": 3,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||pixel.quantserve.com/pixel",
-      "resourceTypes": [
-        "image",
-        "xmlhttprequest",
-        "ping",
-        "script",
-        "other"
-      ]
-    }
-  },
-  {
-    "id": 67,
-    "priority": 3,
-    "action": {
-      "type": "block"
-    },
-    "condition": {
-      "urlFilter": "||sb.scorecardresearch.com/beacon",
-      "resourceTypes": [
-        "image",
-        "xmlhttprequest",
-        "ping",
-        "script",
-        "other"
       ]
     }
   }
